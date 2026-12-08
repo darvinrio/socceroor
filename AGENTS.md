@@ -58,7 +58,7 @@
     - Function before theme - wire data, route, behaviour first, add theme next - plain page better than broken page
     - Each new integration is a new step - debug one new dependency at a time - especially when too many new parts are involved
     - Each todo has a human reviewer criterion
-  - Zero Code
+  - Zero Code - only psuedo code
   - Any key constants or config values (colors, endpoints)
 - Do not progress past a task without explicit permission from the human (this includes spec generation and saving too) - unless overriden with @exec_spec_push
 - Only the Human can commit code - unless overriden with @exec_spec_push

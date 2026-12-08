@@ -30,43 +30,43 @@ Execute in order. Do not start a task without explicit human permission. After
 each task the human reviews and commits, and the commit hash replaces
 `pending`.
 
-- [ ] **T1. Schema module (`src/schema.py`)**
-  - Commit: `pending`
+- [x] **T1. Schema module (`src/schema.py`)**
+  - Commit: `4abd1d5`
   - Human verifiable state: `uv run python -c "from src.schema import State, Game, Line, StartPrice"` exits 0, and `uv run ty check` reports zero errors.
   - Reviewer criterion: structs cover every field of the output contract in §7; all fields fully annotated; no `Any`, no `type: ignore`.
 
-- [ ] **T2. Gamma enumeration with resumable state**
-  - Commit: `pending`
+- [x] **T2. Gamma enumeration with resumable state**
+  - Commit: `1fb3552`
   - Human verifiable state: `uv run python src/fetch_matchlines.py --max-events 5 --dry-run` logs five events and writes `data/cache/polymarket/state.json` containing `event_ids` and a cursor; a second run resumes from that cursor instead of page one.
   - Reviewer criterion: `state.json` is written atomically after every page; identical query parameters are sent on every page; no game files are written in `--dry-run`.
 
-- [ ] **T3. Event parsing: teams, kickoff, moneyline mapping**
-  - Commit: `pending`
+- [x] **T3. Event parsing: teams, kickoff, moneyline mapping**
+  - Commit: `b599752`
   - Human verifiable state: the dry-run log for one event shows parsed `home`/`away`, the kickoff timestamp with its source (`gameStartTime` → `startTime` → `eventDate`), and the mapped home/away/draw token ids.
   - Reviewer criterion: `"A vs. B"` title suffixes are stripped; a missing draw market is flagged with a note rather than guessed; a date-only kickoff adds a warning note.
 
-- [ ] **T4. Data API `as_of` price fetch (new integration)**
-  - Commit: `pending`
+- [x] **T4. Data API `as_of` price fetch (new integration)**
+  - Commit: `3940e30`
   - Human verifiable state: `uv run python src/fetch_matchlines.py --max-events 1` writes `data/cache/polymarket/games/<event_id>.json` with `start_price` populated for each mapped line (resolution may still be `pending`).
   - Reviewer criterion: only `token_id` and `as_of` are sent (no `bucket_seconds`, `start`, `end`, `interval`, `cursor`); `resolution_seconds` is recorded per point; empty `data` is stored as `start_price: null` plus a note.
 
-- [ ] **T5. Resolution derivation and game status**
-  - Commit: `pending`
+- [x] **T5. Resolution derivation and game status**
+  - Commit: `88c0e66`
   - Human verifiable state: a finished past game file shows `won`/`lost` per line, and `status: "complete"` appears only when all three lines have ids, a resolution, and a start price.
   - Reviewer criterion: the Yes token is used consistently; `outcomePrices` are aligned with `outcomes`; `umaResolutionStatus` and `closed` are checked; every anomaly is explained in `notes`.
 
-- [ ] **T6. Retry, backoff, and per-line errors**
-  - Commit: `pending`
+- [x] **T6. Retry, backoff, and per-line errors**
+  - Commit: `c86fa91`
   - Human verifiable state: a run that hits throttling logs retries and still completes; a failed line carries a machine-readable `error` while other games continue.
   - Reviewer criterion: `Retry-After` is honored; at most five attempts; `400`/`404` are recorded per line and do not abort; all logging goes through loguru.
 
-- [ ] **T7. Refresh flags and concurrency**
-  - Commit: `pending`
+- [x] **T7. Refresh flags and concurrency**
+  - Commit: `b081f2a`
   - Human verifiable state: a default run skips an already complete game; `--refresh-fails` re-fetches event metadata by id for an incomplete game; `--refresh` reprocesses everything; `--concurrency` changes the number of in-flight requests.
   - Reviewer criterion: `--refresh-fails` re-fetches metadata instead of reusing cached token ids; flag precedence is documented and deterministic.
 
-- [ ] **T8. Full backfill and verification**
-  - Commit: `pending`
+- [ ] **T8. Full backfill and verification** (backfill paused mid-walk by the user; cache is resumable)
+  - Commit: `d5a345d` (summary logging + HTTP timeout tuning; full run and final spot-checks still pending)
   - Human verifiable state: a full run populates `data/cache/polymarket/games/`, logs complete/incomplete counts, and three spot-checked files cover a complete game, a missing-draw game, and a pending future game.
   - Reviewer criterion: `uv run ruff format .`, `uv run ruff check . --fix`, `uv run ruff check .`, and `uv run ty check` all pass.
 
@@ -91,6 +91,7 @@ only.
 | Game files | `data/cache/polymarket/games/<event_id>.json` |
 | Default concurrency | `4` |
 | Retry attempts | `5` (429/503 only, honoring `Retry-After`) |
+| Network retry attempts | `3` (network-layer failures on idempotent GETs) |
 | Rate limits | Gamma `/events` 500 req/10 s; Data API `/v2/prices-history` 200 req/10 s |
 | HTTP client | stdlib `urllib.request`, descriptive `User-Agent` on every request |
 | CLI entry point | `uv run python src/fetch_matchlines.py` |
@@ -290,9 +291,11 @@ Field rules:
 - Retry `429` and `503` honoring `Retry-After`, with exponential backoff and
   jitter, max 5 attempts. `400`/`404` are recorded as line errors and do not
   abort the run.
-- Network exceptions are logged via `loguru` and recorded per line; the script
-  continues with other games and exits non-zero only on fatal errors (e.g.
-  unwritable cache directory).
+- Network exceptions (connection resets, TLS handshake timeouts) are retried
+  on idempotent GETs with the same exponential backoff and jitter, up to
+  `MAX_NETWORK_ATTEMPTS = 3` attempts. If all attempts fail they are logged via
+  `loguru` and recorded per line; the script continues with other games and
+  exits non-zero only on fatal errors (e.g. unwritable cache directory).
 - All logging through `loguru`; no `print`.
 
 ## 11. CLI
@@ -345,3 +348,14 @@ After implementation:
 4. `uv run ruff check . --fix`
 5. `uv run ruff check .`
 6. `uv run ty check`
+
+## 15. Revisions
+
+- **R1. Retry network-layer failures** (2026-12-08). During the T8 backfill a
+  TLS handshake to one CloudFront edge timed out after `HTTP_TIMEOUT_S` and
+  aborted the whole enumeration walk, although other edges answered the same
+  request in about a second. Idempotent GETs now retry `URLError`/`OSError`
+  with the same jittered exponential backoff used for throttling, up to
+  `MAX_NETWORK_ATTEMPTS = 3` attempts, before surfacing `network_error`
+  (see §10). Code: `src/fetch_matchlines.py` (`MAX_NETWORK_ATTEMPTS`,
+  `_backoff_delay`, `http_get_bytes`). Commit: `pending`.
