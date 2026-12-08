@@ -12,12 +12,15 @@ This module implements spec 001 tasks **T2–T4**:
   moneyline line, plus the first atomically written per-game JSON snapshots
   under ``data/cache/polymarket/games/`` (§7.3, §8 step 3). Each enumerated
   event is processed as its Gamma page arrives, before the next page is
-  requested (§8 step 2.3); outside ``--dry-run`` the game file is written,
-  while start prices and resolution may still be pending (T5 derives status).
+  requested (§8 step 2.3); outside ``--dry-run`` the game file is written.
+ * T5 — resolution derivation from Gamma market metadata (§6.4): every mapped
+   moneyline line gets its Yes-token-derived ``resolution`` plus verbatim
+   ``resolution_status``/``closed_time``, with per-line notes for anomalies;
+   the game-level ``status`` is finalized after start prices are fetched
+   (§7.3 field rules).
 
 Later tasks of spec 001 extend this file:
 
-* T5 — resolution derivation and game status.
 * T6 — full retry/backoff policy with ``Retry-After`` support and per-line
   machine-readable error codes.
 * T7 — ``--concurrency``, ``--refresh``, ``--refresh-fails`` flags.
@@ -100,6 +103,14 @@ RETRY_DELAY_S = 1.0
 
 MONEYLINE_MARKET_TYPE = "moneyline"
 """``sportsMarketType`` value identifying the markets mapped to game lines."""
+
+RESOLUTION_PRICE_EPSILON = 0.01
+"""Tolerance on a resolved market's Yes price when classifying a line (§6.4).
+
+A resolved moneyline market pays out exactly 1 (win) or 0 (loss); anything
+within this distance of either end is accepted as such, and everything in
+between stays ``"pending"`` with a note rather than being silently guessed.
+"""
 
 TEAM_SEPARATOR_RE = re.compile(r"\s+vs\.?\s+", re.IGNORECASE)
 """Regex splitting a ``"A vs. B"`` event title into home and away halves."""
@@ -614,6 +625,158 @@ def _yes_token_id(market: schema.GammaMarket) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Resolution derivation (spec §6.4; T5)
+# ---------------------------------------------------------------------------
+
+
+def _decode_outcome_prices(text: str | None) -> list[float] | None:
+    """Decode Gamma's JSON-encoded ``outcomePrices`` array into floats (§6.4).
+
+    Prices arrive as strings — typically ``["1", "0"]`` on a resolved market,
+    occasionally numeric or Python-repr encoded like the other array fields —
+    so decoding mirrors :func:`_decode_string_array`: strict JSON first, then
+    an ``ast.literal_eval`` fallback that also coerces numeric-looking string
+    items. Booleans are rejected (they are ints, but never prices).
+
+    Args:
+        text: Raw JSON-encoded price-array string, or ``None``/blank.
+
+    Returns:
+        The price floats in the order of ``outcomes``, or ``None`` when the
+        input is missing, blank, or not an array of floats (or numeric strings).
+
+    """
+    if text is None or not text.strip():
+        return None
+    try:
+        decoded = msgspec.json.decode(text, type=list[float])
+    except (msgspec.ValidationError, ValueError):
+        decoded = None
+    if decoded is not None:
+        return decoded
+    try:
+        fallback = ast.literal_eval(text.strip())
+    except (SyntaxError, ValueError, TypeError):
+        return None
+    if not isinstance(fallback, (list, tuple)):
+        return None
+    values: list[float] = []
+    for item in fallback:
+        if isinstance(item, bool):  # bools are ints; never prices
+            return None
+        value: float | None = None
+        if isinstance(item, str):
+            try:
+                value = float(item)
+            except ValueError:
+                return None
+        elif isinstance(item, (int, float)):
+            value = float(item)
+        if value is None:
+            return None
+        values.append(value)
+    return values
+
+
+def _derive_line_resolution(
+    game: schema.Game, line_key: schema.LineKey, market: schema.GammaMarket
+) -> None:
+    """Derive one moneyline line's resolution from its Gamma market (§6.4).
+
+    Resolution is read exclusively from the Yes side: ``outcomes`` and
+    ``outcomePrices`` are aligned arrays, and for a resolved moneyline market
+    the Yes price is 1 (win) or 0 (loss); the No token is never consulted. A
+    line only counts as resolved when both confirmation fields agree —
+    ``umaResolutionStatus == "resolved"`` together with ``closed == true``
+    (§6.4, reviewer criteria); otherwise it stays ``"pending"``, and the raw
+    ``umaResolutionStatus``/``closedTime`` values are stored verbatim on the
+    line (T3 wiring in :func:`parse_event`).
+
+    Every anomaly is explained in ``game.notes`` instead of being guessed: a
+    market marked resolved but not closed, outcome prices that are missing or
+    misaligned with outcomes (or have no Yes entry), and Yes prices that are
+    neither 0 nor 1 within :data:`RESOLUTION_PRICE_EPSILON`. Markets that are
+    simply not resolved yet (pending future games) need no note — their
+    ``resolution_status`` carries the verbatim Gamma value.
+
+    Args:
+        game: The game whose line is mutated; notes are appended to it.
+        line_key: Which of the three lines this market belongs to.
+        market: The Gamma moneyline market mapped onto ``line_key``.
+
+    """
+    line = game.lines[line_key]
+    resolved_status = (market.uma_resolution_status or "").strip().lower() == "resolved"
+
+    if resolved_status and market.closed is not True:
+        game.notes.append(
+            f"{line_key}: market {market.id} is marked resolved but `closed` is not true"
+        )
+        return
+    if not resolved_status:
+        return  # pending/proposed/etc.; resolution stays "pending", status stored verbatim
+
+    outcomes = _decode_string_array(market.outcomes)
+    prices = _decode_outcome_prices(market.outcome_prices)
+    yes_index = None
+    if outcomes is not None:
+        for index, label in enumerate(outcomes):
+            if label.strip().lower() == "yes":
+                yes_index = index
+                break
+    if (
+        outcomes is None
+        or prices is None
+        or yes_index is None
+        or len(prices) != len(outcomes)
+    ):
+        game.notes.append(
+            f"{line_key}: market {market.id} did not expose a usable aligned "
+            "Yes outcome price for resolution"
+        )
+        return
+
+    yes_price = prices[yes_index]
+    if abs(yes_price - 1.0) <= RESOLUTION_PRICE_EPSILON:
+        line.resolution = "won"
+    elif abs(yes_price) <= RESOLUTION_PRICE_EPSILON:
+        line.resolution = "lost"
+    else:
+        game.notes.append(
+            f"{line_key}: resolved market {market.id} has an unexpected Yes price "
+            f"{yes_price}"
+        )
+
+
+def _derive_game_status(game: schema.Game) -> schema.GameStatus:
+    """Return ``"complete"`` when all three lines are fully resolved (§7.3, T5).
+
+    Per the §7.3 field rules a game is complete only when every line carries a
+    market id and token id, a resolution other than ``"pending"``, and a start
+    price; anything missing keeps it ``"incomplete"`` so later ``--refresh-fails``
+    runs (T7) can re-derive the file (§13).
+
+    Args:
+        game: The game whose lines are inspected.
+
+    Returns:
+        ``"complete"`` or ``"incomplete"`` per §7.3.
+
+    """
+    return (
+        "complete"
+        if all(
+            line.market_id is not None
+            and line.token_id is not None
+            and line.resolution != "pending"
+            and line.start_price is not None
+            for line in game.lines.values()
+        )
+        else "incomplete"
+    )
+
+
 def _derive_kickoff(
     event: schema.GammaEvent, moneyline_markets: list[schema.GammaMarket]
 ) -> tuple[str | None, KickoffSource | None]:
@@ -651,11 +814,15 @@ def parse_event(
 
     Fills in title-derived teams (:func:`parse_title`), kickoff with its
     source (§6.3), the moneyline-to-line mapping with Yes token ids (§8 step
-    3), and a ``notes`` entry for every anomaly: unparseable titles, missing or
-    unmatched lines (flagged, never guessed — §13), date-only kickoffs, and no
-    kickoff at all. Score, end flag, and finished timestamp are copied through
-    from the event; start prices are fetched and files written by T4's caller
-    (:func:`process_enumerated_event`), while resolution arrives in T5, so
+    3) and — for every mapped line — the T5 resolution derived from the
+    market's Yes outcome price (§6.4), plus verbatim ``resolution_status``/
+    ``closed_time``. A ``notes`` entry explains every anomaly: unparseable
+    titles, missing or unmatched lines (flagged, never guessed — §13),
+    date-only kickoffs, no kickoff at all, and resolution-side anomalies
+    (markets that are simply not resolved yet are normal state, not notes).
+    Score, end flag, and finished timestamp are copied through from the event;
+    start prices are fetched by :func:`process_enumerated_event`, which also
+    finalizes ``status`` once every line has one (§7.3 field rules), so
     ``fetched_at`` stays unset here and ``status`` remains its default
     ``"incomplete"``.
 
@@ -705,11 +872,17 @@ def parse_event(
             )
             continue
         token_id = _yes_token_id(market)
-        game.lines[key] = schema.Line(market_id=market.id, token_id=token_id)
+        game.lines[key] = schema.Line(
+            market_id=market.id,
+            token_id=token_id,
+            resolution_status=market.uma_resolution_status,
+            closed_time=market.closed_time,
+        )
         if token_id is None:
             game.notes.append(
                 f"{key}: market {market.id} did not expose a 'Yes' outcome token"
             )
+        _derive_line_resolution(game, key, market)
 
     kickoff, source = _derive_kickoff(event, moneyline_markets)
     game.kickoff = kickoff
@@ -729,10 +902,10 @@ def _log_parsed_summary(
     """Log the parsed summary of one enumerated event (T3).
 
     The summary line carries the event id, title, parsed home/away teams, the
-    kickoff timestamp and its source, and the market/token ids mapped onto each
-    line; every anomaly note follows on its own line. Runs in every mode
-    without touching disk; game files are written separately by
-    :func:`process_enumerated_event`.
+    kickoff timestamp and its source, and — for each line — the market/token
+    ids mapped onto it plus its derived resolution; every anomaly note follows
+    on its own line. Runs in every mode without touching disk; game files are
+    written separately by :func:`process_enumerated_event`.
 
     Args:
         game: The parsed game skeleton produced by :func:`parse_event`.
@@ -749,7 +922,8 @@ def _log_parsed_summary(
         game.kickoff or "<none found>",
         kickoff_source or "<none>",
         "; ".join(
-            f"{key} market={line.market_id or 'none'} token={line.token_id or 'none'}"
+            f"{key} market={line.market_id or 'none'} token={line.token_id or 'none'} "
+            f"resolution={line.resolution}"
             for key, line in game.lines.items()
         ),
     )
@@ -881,10 +1055,10 @@ def process_enumerated_event(
 
     Parsing happens once per event (§8 step 2.3): the T3 summary is logged in
     every mode, then — outside ``--dry-run`` only — kickoff start prices are
-    fetched via Data API ``as_of`` reads (§6.2) and the game snapshot is written
-    atomically. Resolution stays ``"pending"`` here because deriving it from
-    outcome prices is T5; ``status`` therefore remains ``"incomplete"`` until
-    then, which also keeps reruns idempotent (§9).
+    fetched via Data API ``as_of`` reads (§6.2), the game-level status is
+    derived from all three lines (T5, §7.3 field rules), and the snapshot is
+    written atomically. Line resolutions arrive with :func:`parse_event`, so a
+    finished game re-derived on rerun still lands on ``"complete"`` (§9).
 
     Args:
         event: A decoded Gamma event for one soccer match.
@@ -900,6 +1074,7 @@ def process_enumerated_event(
     _log_parsed_summary(game, kickoff_source)
     if not dry_run:
         _fetch_start_prices(game)
+        game.status = _derive_game_status(game)
         save_game(game, cache_dir)
         logger.info("event {} wrote game file status={}", game.event_id, game.status)
     return game
