@@ -1,6 +1,6 @@
 """One-off, resumable fetch of Polymarket soccer moneyline snapshots (spec 001).
 
-This module implements spec 001 tasks **T2–T4**:
+This module implements spec 001 tasks **T2–T6**:
 
 * T2 — Gamma ``/events/keyset`` enumeration with a resumable, atomically
   persisted cursor in ``data/cache/polymarket/state.json``.
@@ -13,16 +13,19 @@ This module implements spec 001 tasks **T2–T4**:
   under ``data/cache/polymarket/games/`` (§7.3, §8 step 3). Each enumerated
   event is processed as its Gamma page arrives, before the next page is
   requested (§8 step 2.3); outside ``--dry-run`` the game file is written.
- * T5 — resolution derivation from Gamma market metadata (§6.4): every mapped
-   moneyline line gets its Yes-token-derived ``resolution`` plus verbatim
-   ``resolution_status``/``closed_time``, with per-line notes for anomalies;
-   the game-level ``status`` is finalized after start prices are fetched
-   (§7.3 field rules).
+* T5 — resolution derivation from Gamma market metadata (§6.4): every mapped
+  moneyline line gets its Yes-token-derived ``resolution`` plus verbatim
+  ``resolution_status``/``closed_time``, with per-line notes for anomalies;
+  the game-level ``status`` is finalized after start prices are fetched
+  (§7.3 field rules).
+* T6 — retry/backoff policy (§10): at most :data:`MAX_HTTP_ATTEMPTS` attempts
+  per request, retries limited to HTTP ``429``/``503`` with ``Retry-After``
+  honored on top of exponential backoff and jitter. Every failed request is
+  logged via loguru and carries a machine-readable code, so one line records
+  its own error while the run continues with the others (§7.3 ``error``, §10).
 
 Later tasks of spec 001 extend this file:
 
-* T6 — full retry/backoff policy with ``Retry-After`` support and per-line
-  machine-readable error codes.
 * T7 — ``--concurrency``, ``--refresh``, ``--refresh-fails`` flags.
 
 Invocation (from the repository root):
@@ -39,6 +42,7 @@ from __future__ import annotations
 import argparse
 import ast
 import os
+import random
 import re
 import time
 import unicodedata
@@ -46,6 +50,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import UTC, date, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Literal
 
@@ -92,14 +97,34 @@ GAMES_DIR_NAME = "games"
 HTTP_TIMEOUT_S = 30.0
 """Per-request timeout in seconds."""
 
-HTTP_ATTEMPTS = 3
-"""Attempts per request before giving up. The full retry policy (honoring
-``Retry-After``, exponential backoff with jitter, and per-line error records)
-is implemented in T6; this is the minimal transient-failure guard needed for
-enumeration to survive Cloudflare hiccups."""
+MAX_HTTP_ATTEMPTS = 5
+"""Maximum attempts per request before giving up (§5, §10). Retries apply only
+to the statuses in :data:`RETRYABLE_HTTP_STATUSES`; every other failure is
+recorded — per line when it belongs to a game — instead of stalling the run."""
 
-RETRY_DELAY_S = 1.0
-"""Fixed delay between attempts (replaced by exponential backoff in T6)."""
+RETRYABLE_HTTP_STATUSES = frozenset({429, 503})
+"""HTTP status codes eligible for retry with backoff (§5, §10): throttling
+responses only. Other statuses (e.g. ``400``/``404``) are recorded per line
+without being retried or aborting the run (§10)."""
+
+HTTP_BACKOFF_BASE_S = 1.0
+"""Base delay of the exponential backoff; it doubles on every retry attempt."""
+
+RETRY_AFTER_MAX_S = 30.0
+"""Safety ceiling applied to a server-provided ``Retry-After`` wait, so a
+pathological value cannot stall the run (§10: honor ``Retry-After``)."""
+
+ERROR_CODE_NETWORK = "network_error"
+"""Line error code for a request that failed at the network layer (§7.3)."""
+
+ERROR_CODE_MALFORMED_PAYLOAD = "malformed_payload"
+"""Line error code for a response that arrived cleanly as JSON but violated
+the expected schema."""
+
+ERROR_CODE_FETCH_FAILED = "fetch_failed"
+"""Fallback line error code when a failed request carries no more specific one
+(§7.3 ``error``); unreachable in practice since every :func:`FetchError` raised
+by the request helpers sets a code."""
 
 MONEYLINE_MARKET_TYPE = "moneyline"
 """``sportsMarketType`` value identifying the markets mapped to game lines."""
@@ -136,7 +161,20 @@ KickoffSource = Literal["gameStartTime", "startTime", "eventDate"]
 
 
 class FetchError(RuntimeError):
-    """Raised when a Gamma request or state write fails permanently."""
+    """Raised when a request, payload decode, or state write fails permanently.
+
+    Attributes:
+        code: Short machine-readable reason for the failure — an HTTP status
+            (``"http_400"``), retry exhaustion (``"http_429_exhausted"``),
+            ``"network_error"``, ``"malformed_payload"``, or a state I/O code —
+            letting callers record per-line errors in game files (§7.3). ``None``
+            when no such classification applies, e.g. cache-file failures.
+
+    """
+
+    def __init__(self, message: str, code: str | None = None) -> None:
+        super().__init__(message)
+        self.code = code
 
 
 def utc_now_iso() -> str:
@@ -152,51 +190,130 @@ def utc_now_iso() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def http_get_bytes(url: str, attempts: int = HTTP_ATTEMPTS) -> bytes:
-    """Perform a GET request and return the raw response body.
+def _parse_retry_after(header_value: str | None) -> float | None:
+    """Parse an HTTP ``Retry-After`` header value into seconds (§10).
 
-    Transient failures (network errors and retryable HTTP statuses such as
-    429/5xx) are retried with a short fixed delay; everything else raises.
-    The full retry policy for production runs is added in T6.
+    The integer-seconds form is accepted; the HTTP-date form (RFC 7231) is also
+    handled for robustness. Missing, blank, or unparseable values yield ``None``
+    so the caller falls back to exponential backoff with jitter.
+
+    Args:
+        header_value: Raw ``Retry-After`` header value, or ``None`` when the
+            response did not send one.
+
+    Returns:
+        The non-negative number of seconds the server asked to wait, or ``None``.
+
+    """
+    if header_value is None or not header_value.strip():
+        return None
+    text = header_value.strip()
+    try:
+        return max(0.0, float(text))
+    except ValueError:
+        pass  # not seconds; fall through to the HTTP-date form
+    try:
+        when = parsedate_to_datetime(text)
+    except (TypeError, ValueError):
+        return None
+    if when is None:
+        return None
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=UTC)  # bare HTTP-dates are treated as UTC
+    return max(0.0, (when - datetime.now(UTC)).total_seconds())
+
+
+def _retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:
+    """Compute the delay before retrying a throttled request (§10).
+
+    Honors the server's ``Retry-After`` header when present — clamped to
+    :data:`RETRY_AFTER_MAX_S` so a pathological value cannot stall the run —
+    otherwise exponential backoff from :data:`HTTP_BACKOFF_BASE_S` (doubling on
+    every attempt) with uniform jitter.
+
+    Args:
+        exc: The throttling HTTP response currently being retried.
+        attempt: One-based number of the attempt that just failed.
+
+    Returns:
+        Seconds to sleep before the next attempt.
+
+    """
+    retry_after = _parse_retry_after(exc.headers.get("Retry-After"))
+    if retry_after is not None:
+        return min(retry_after, RETRY_AFTER_MAX_S)
+    backoff = HTTP_BACKOFF_BASE_S * float(2 ** (attempt - 1))
+    return random.uniform(backoff / 2.0, backoff)
+
+
+def _http_error_code(status: int, exhausted: bool) -> str:
+    """Build the machine-readable code recorded for a failed request (§7.3).
+
+    Args:
+        status: HTTP status code of the failing response.
+        exhausted: Whether every allowed attempt was made and all were still
+            throttled; retry exhaustion produces an ``_exhausted`` suffix so
+            codes read like ``"http_429_exhausted"`` (§7.3 example).
+
+    Returns:
+        A code like ``"http_400"`` or ``"http_503_exhausted"``.
+
+    """
+    return f"http_{status}{'_exhausted' if exhausted else ''}"
+
+
+def http_get_bytes(url: str) -> bytes:
+    """Perform a GET request and return the raw response body (§10).
+
+    Retry policy (§5, §10): at most :data:`MAX_HTTP_ATTEMPTS` attempts per
+    request. Only the throttling statuses in :data:`RETRYABLE_HTTP_STATUSES`
+    (``429``/``503``) are retried; those waits honor ``Retry-After`` on top of
+    exponential backoff with jitter. Everything else — other HTTP statuses,
+    network exceptions — surfaces immediately as a :class:`FetchError` carrying
+    a machine-readable code, so callers record per-line errors (§7.3) while the
+    run continues with the remaining lines and games (§10).
 
     Args:
         url: Absolute HTTPS URL to request.
-        attempts: Maximum number of attempts before giving up.
 
     Raises:
-        FetchError: After ``attempts`` are exhausted or on a non-retryable
-            HTTP error.
+        FetchError: After retries are exhausted or on a non-retryable failure;
+            its ``code`` attribute carries the machine-readable reason (e.g.
+            ``"http_404"`` or ``"network_error"``).
 
     """
-    for attempt in range(1, attempts + 1):
+    for attempt in range(1, MAX_HTTP_ATTEMPTS + 1):
         request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         try:
             with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
                 return response.read()
         except urllib.error.HTTPError as exc:
-            retryable_status = exc.code in {429, 500, 501, 502, 503, 504}
-            if not retryable_status or attempt == attempts:
-                raise FetchError(f"HTTP {exc.code} from {url}") from exc
-            logger.warning(
-                "HTTP {} from {}; retrying in {:.0f}s (attempt {}/{})",
-                exc.code,
-                url,
-                RETRY_DELAY_S,
-                attempt + 1,
-                attempts,
-            )
+            retryable_status = exc.code in RETRYABLE_HTTP_STATUSES
+            if retryable_status and attempt < MAX_HTTP_ATTEMPTS:
+                delay = _retry_delay(exc, attempt)
+                logger.warning(
+                    "HTTP {} from {}; retrying in {:.1f}s (attempt {}/{})",
+                    exc.code,
+                    url,
+                    delay,
+                    attempt + 1,
+                    MAX_HTTP_ATTEMPTS,
+                )
+                time.sleep(delay)
+            else:
+                raise FetchError(
+                    f"HTTP {exc.code} from {url}",
+                    code=_http_error_code(exc.code, exhausted=retryable_status),
+                ) from exc
         except (urllib.error.URLError, OSError) as exc:
-            if attempt == attempts:
-                raise FetchError(f"request to {url} failed: {exc}") from exc
-            logger.warning(
-                "{}; retrying in {:.0f}s (attempt {}/{})",
-                exc,
-                RETRY_DELAY_S,
-                attempt + 1,
-                attempts,
-            )
-        time.sleep(RETRY_DELAY_S)
-    raise FetchError(f"unreachable: exhausted retries for {url}")
+            # Network exceptions are not retried (§5 limits retries to 429/503);
+            # they are logged where caught and recorded per line instead (§10).
+            raise FetchError(
+                f"request to {url} failed: {exc}", code=ERROR_CODE_NETWORK
+            ) from exc
+    raise FetchError(
+        f"unreachable: exhausted retries for {url}"  # defensive; every path returns or raises
+    )
 
 
 def build_events_url(cursor: str | None, page_size: int) -> str:
@@ -250,7 +367,10 @@ def fetch_events_page(cursor: str | None, page_size: int) -> schema.GammaEventsP
     try:
         return msgspec.json.decode(raw, type=schema.GammaEventsPage, strict=False)
     except (msgspec.ValidationError, ValueError) as exc:
-        raise FetchError(f"malformed Gamma events payload from {url}: {exc}") from exc
+        raise FetchError(
+            f"malformed Gamma events payload from {url}: {exc}",
+            code=ERROR_CODE_MALFORMED_PAYLOAD,
+        ) from exc
 
 
 # ---------------------------------------------------------------------------
@@ -303,7 +423,10 @@ def fetch_start_price(token_id: str, as_of_epoch: int) -> schema.PricesHistoryPa
     try:
         return msgspec.json.decode(raw, type=schema.PricesHistoryPage, strict=False)
     except (msgspec.ValidationError, ValueError) as exc:
-        raise FetchError(f"malformed prices-history payload from {url}: {exc}") from exc
+        raise FetchError(
+            f"malformed prices-history payload from {url}: {exc}",
+            code=ERROR_CODE_MALFORMED_PAYLOAD,
+        ) from exc
 
 
 def load_state(cache_dir: Path) -> schema.State:
@@ -982,9 +1105,10 @@ def _fetch_start_prices(game: schema.Game) -> None:
     """Populate ``start_price`` for every mapped line with one ``as_of`` read.
 
     At most three requests per game (§9): one per line that has a Yes token and
-    a derivable kickoff. A request failure never aborts the run — the line keeps
-    a null start price plus an explanatory note; machine-readable ``error``
-    codes arrive with the full retry policy in T6.
+    a derivable kickoff. A request failure never aborts the run (§10): after the
+    retry policy is exhausted the failing line carries a machine-readable
+    ``error`` code, an explanatory note, and a null start price, while the
+    remaining lines — and every later game — continue unaffected.
 
     Args:
         game: The parsed game skeleton; its lines are mutated in place.
@@ -998,9 +1122,15 @@ def _fetch_start_prices(game: schema.Game) -> None:
         try:
             page = fetch_start_price(line.token_id, epoch)
         except FetchError as exc:
+            code = exc.code if exc.code is not None else ERROR_CODE_FETCH_FAILED
             logger.warning(
-                "event {}: {} start-price request failed: {}", game.event_id, key, exc
+                "event {}: {} start-price request failed ({}): {}",
+                game.event_id,
+                key,
+                code,
+                exc,
             )
+            line.error = code
             game.notes.append(f"{key}: start-price request failed: {exc}")
             continue
         line.start_price = pick_start_price(page.data)
@@ -1248,7 +1378,8 @@ def main() -> int:
     try:
         enumerate_events(Path(args.cache_dir), args.max_events, args.dry_run)
     except FetchError as exc:
-        logger.error("fatal fetch error: {}", exc)
+        suffix = f" ({exc.code})" if exc.code is not None else ""
+        logger.error("fatal fetch error{}: {}", suffix, exc)
         return 1
     return 0
 
