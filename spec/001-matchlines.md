@@ -40,8 +40,8 @@ each task the human reviews and commits, and the commit hash replaces
   - Human verifiable state: `uv run python src/fetch_matchlines.py --max-events 5 --dry-run` logs five events and writes `data/cache/polymarket/state.json` containing `event_ids` and a cursor; a second run resumes from that cursor instead of page one.
   - Reviewer criterion: `state.json` is written atomically after every page; identical query parameters are sent on every page; no game files are written in `--dry-run`.
 
-- [ ] **T3. Event parsing: teams, kickoff, moneyline mapping**
-  - Commit: `pending`
+- [x] **T3. Event parsing: teams, kickoff, moneyline mapping**
+  - Commit: `b599752`
   - Human verifiable state: the dry-run log for one event shows parsed `home`/`away`, the kickoff timestamp with its source (`gameStartTime` → `startTime` → `eventDate`), and the mapped home/away/draw token ids.
   - Reviewer criterion: `"A vs. B"` title suffixes are stripped; a missing draw market is flagged with a note rather than guessed; a date-only kickoff adds a warning note.
 
