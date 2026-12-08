@@ -65,8 +65,8 @@ each task the human reviews and commits, and the commit hash replaces
   - Human verifiable state: a default run skips an already complete game; `--refresh-fails` re-fetches event metadata by id for an incomplete game; `--refresh` reprocesses everything; `--concurrency` changes the number of in-flight requests.
   - Reviewer criterion: `--refresh-fails` re-fetches metadata instead of reusing cached token ids; flag precedence is documented and deterministic.
 
-- [ ] **T8. Full backfill and verification**
-  - Commit: `pending`
+- [ ] **T8. Full backfill and verification** (backfill paused mid-walk by the user; cache is resumable)
+  - Commit: `d5a345d` (summary logging + HTTP timeout tuning; full run and final spot-checks still pending)
   - Human verifiable state: a full run populates `data/cache/polymarket/games/`, logs complete/incomplete counts, and three spot-checked files cover a complete game, a missing-draw game, and a pending future game.
   - Reviewer criterion: `uv run ruff format .`, `uv run ruff check . --fix`, `uv run ruff check .`, and `uv run ty check` all pass.
 
