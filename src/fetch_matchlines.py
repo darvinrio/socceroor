@@ -1,6 +1,6 @@
 """One-off, resumable fetch of Polymarket soccer moneyline snapshots (spec 001).
 
-This module implements spec 001 tasks **T2–T6**:
+This module implements spec 001 tasks **T2–T8**:
 
 * T2 — Gamma ``/events/keyset`` enumeration with a resumable, atomically
   persisted cursor in ``data/cache/polymarket/state.json``.
@@ -30,6 +30,10 @@ This module implements spec 001 tasks **T2–T6**:
   default run skips events backed by complete game files (§8 step 3, §9);
   ``--concurrency`` (default :data:`DEFAULT_CONCURRENCY`, §5) bounds in-flight
   per-event requests via a bounded thread pool (§10).
+
+ * T8 — full-backfill verification: after a non-dry-run pass, log the
+   complete/incomplete totals across every cached game snapshot so a full run
+   can be inspected at a glance (spec §14, task T8).
 
 Invocation (from the repository root):
 
@@ -104,8 +108,14 @@ DATA_API_PRICES_URL = "https://data-api.polymarket.com/v2/prices-history"
 GAMES_DIR_NAME = "games"
 """Directory under the cache dir holding one JSON snapshot per game event."""
 
-HTTP_TIMEOUT_S = 30.0
-"""Per-request timeout in seconds."""
+HTTP_TIMEOUT_S = 12.0
+"""Per-request timeout in seconds.
+
+Deliberately well above the observed healthy-response latency (Gamma keyset
+pages ~1–2 s, Data API ``as_of`` reads under 1 s) but low enough that an
+intermittent connection-level stall — which receives nothing for the whole
+window — fails fast and is retried from the last persisted cursor (§9) instead
+of burning half a minute per occurrence."""
 
 DEFAULT_CONCURRENCY = 4
 """Default number of in-flight per-event requests for ``--concurrency`` (§5,
@@ -1296,6 +1306,44 @@ def _read_game_file_status(path: Path) -> schema.GameStatus | None:
         return None
 
 
+def _log_game_file_summary(cache_dir: Path) -> None:
+    """Log complete/incomplete totals across every cached game snapshot (T8).
+
+    Inspects ``games/<event_id>.json`` produced by earlier and current passes
+    and reports how many games are complete — all three lines carry ids, a
+    resolution, and a start price (§7.3 field rules) — how many are still
+    incomplete, and how many files could not be read or decoded (those get
+    rebuilt on the next run anyway, §8 step 4).
+
+    Args:
+        cache_dir: Cache directory holding the ``games/`` subdirectory. A
+            missing directory is logged at debug level and nothing is counted.
+
+    """
+    games_dir = cache_dir / GAMES_DIR_NAME
+    if not games_dir.is_dir():
+        logger.debug("game summary: no {} directory yet in {}", games_dir, cache_dir)
+        return
+    complete = 0
+    incomplete = 0
+    unreadable = 0
+    for path in sorted(games_dir.glob("*.json")):
+        status = _read_game_file_status(path)
+        if status == "complete":
+            complete += 1
+        elif status is not None:
+            incomplete += 1
+        else:  # unreadable or corrupt; the next run rebuilds it (§8 step 4)
+            unreadable += 1
+    logger.info(
+        "game snapshot summary: {} complete, {} incomplete, {} unreadable of {} file(s)",
+        complete,
+        incomplete,
+        unreadable,
+        complete + incomplete + unreadable,
+    )
+
+
 def _is_complete_cached_game(cache_dir: Path, event_id: str) -> bool:
     """Return whether ``event_id`` is already backed by a complete game file.
 
@@ -1683,6 +1731,10 @@ def main() -> int:
     (§8 steps 4–5); when both flags are given ``--refresh`` wins, as documented
     in :func:`parse_args`.
 
+    On success outside ``--dry-run`` the cached game snapshots' totals are
+    logged as one summary line: complete, incomplete, unreadable (T8, spec
+    §14).
+
     Returns:
         ``0`` on success, ``1`` on a fatal fetch or state error. Only fatal
         errors (unwritable cache directory, corrupt state file) exit non-zero;
@@ -1710,6 +1762,8 @@ def main() -> int:
             enumerate_events(
                 cache_dir, args.max_events, args.dry_run, concurrency=args.concurrency
             )
+        if not args.dry_run:
+            _log_game_file_summary(cache_dir)  # T8: report the run's totals
     except FetchError as exc:
         suffix = f" ({exc.code})" if exc.code is not None else ""
         logger.error("fatal fetch error{}: {}", suffix, exc)
