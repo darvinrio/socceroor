@@ -24,9 +24,12 @@ This module implements spec 001 tasks **T2–T6**:
   logged via loguru and carries a machine-readable code, so one line records
   its own error while the run continues with the others (§7.3 ``error``, §10).
 
-Later tasks of spec 001 extend this file:
-
-* T7 — ``--concurrency``, ``--refresh``, ``--refresh-fails`` flags.
+* T7 — refresh flags and concurrency (§8 steps 4–5, §11): ``--refresh`` /
+  ``--refresh-fails`` reprocess cached games by re-fetching each event's full
+  Gamma metadata **by id** (markets can be added after the first pass); a
+  default run skips events backed by complete game files (§8 step 3, §9);
+  ``--concurrency`` (default :data:`DEFAULT_CONCURRENCY`, §5) bounds in-flight
+  per-event requests via a bounded thread pool (§10).
 
 Invocation (from the repository root):
 
@@ -49,6 +52,7 @@ import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -65,6 +69,12 @@ import schema
 
 GAMMA_EVENTS_URL = "https://gamma-api.polymarket.com/events/keyset"
 """Base URL of the Gamma events keyset endpoint."""
+
+GAMMA_EVENTS_BY_ID_URL = "https://gamma-api.polymarket.com/events"
+"""Base URL of the Gamma ``/events`` endpoint, used for single-event fetches by
+id (§8 step 4). The ``id`` parameter must be a single integer — comma-separated
+lists are rejected with HTTP 422 — so refresh passes request events one at a
+time."""
 
 TAG_SLUG = "soccer"
 """Gamma tag slug selecting soccer events."""
@@ -96,6 +106,11 @@ GAMES_DIR_NAME = "games"
 
 HTTP_TIMEOUT_S = 30.0
 """Per-request timeout in seconds."""
+
+DEFAULT_CONCURRENCY = 4
+"""Default number of in-flight per-event requests for ``--concurrency`` (§5,
+§11): bounded parallelism over modest thread counts so the documented Gamma
+and Data API rate limits are comfortably respected at default settings."""
 
 MAX_HTTP_ATTEMPTS = 5
 """Maximum attempts per request before giving up (§5, §10). Retries apply only
@@ -1210,10 +1225,262 @@ def process_enumerated_event(
     return game
 
 
+# ---------------------------------------------------------------------------
+# Refresh flags and concurrency (spec §8 steps 4–5; T7)
+# ---------------------------------------------------------------------------
+
+
+def fetch_event_by_id(event_id: str) -> schema.GammaEvent:
+    """Fetch one event's full Gamma metadata directly by id (§8 step 4).
+
+    Requests ``GET /events?id=<event_id>``. The endpoint validates ``id`` as a
+    single integer, so comma-separated lists are rejected with HTTP 422 —
+    refresh passes therefore fetch events one at a time (a bounded thread pool
+    keeps several in flight, §10). The response document has the same shape as
+    a keyset page entry, including its nested markets, which may have been
+    added or changed since this event was first enumerated (§8 step 4: markets
+    can be added after the first pass), so re-derivation starts from fresh
+    metadata rather than cached token ids.
+
+    Args:
+        event_id: Gamma event id to fetch (as stored in ``state.json`` or as
+            the stem of a cached game file name).
+
+    Returns:
+        The decoded :class:`schema.GammaEvent` for ``event_id``.
+
+    Raises:
+        FetchError: When the request fails, the payload is malformed, or no
+            event with that id exists any more.
+    """
+    url = f"{GAMMA_EVENTS_BY_ID_URL}?id={urllib.parse.quote(str(event_id), safe='')}"
+    logger.debug("GET {}", url)
+    raw = http_get_bytes(url)
+    try:
+        events = msgspec.json.decode(raw, type=list[schema.GammaEvent], strict=False)
+    except (msgspec.ValidationError, ValueError) as exc:
+        raise FetchError(
+            f"malformed Gamma event-by-id payload for {event_id}: {exc}",
+            code=ERROR_CODE_MALFORMED_PAYLOAD,
+        ) from exc
+    if not events:
+        raise FetchError(f"Gamma returned no event with id {event_id}")
+    return events[0]
+
+
+def _read_game_file_status(path: Path) -> schema.GameStatus | None:
+    """Return the ``status`` stored in one cached game file, or ``None``.
+
+    A missing, unreadable, or corrupt file yields ``None``: callers treat that
+    as "must reprocess" rather than a fatal error (§10), so a damaged cache
+    entry is simply rebuilt on the next run instead of being silently skipped.
+
+    Args:
+        path: Path of a ``games/<event_id>.json`` snapshot to inspect.
+
+    Returns:
+        The persisted :data:`schema.GameStatus`, or ``None`` when the file is
+        absent, unreadable, or cannot be decoded as a game snapshot.
+    """
+    if not path.exists():
+        return None
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        logger.warning("could not read game file {}: {}", path, exc)
+        return None
+    try:
+        return msgspec.json.decode(raw, type=schema.Game, strict=False).status
+    except (msgspec.ValidationError, ValueError) as exc:
+        logger.warning("corrupt game file {}: {}", path, exc)
+        return None
+
+
+def _is_complete_cached_game(cache_dir: Path, event_id: str) -> bool:
+    """Return whether ``event_id`` is already backed by a complete game file.
+
+    Default enumeration runs skip such events (§8 step 3: only ids not backed
+    by a ``complete`` file are processed; §9: repeated runs are idempotent
+    without ``--refresh``). Refresh passes select candidates themselves and
+    never consult this predicate.
+
+    Args:
+        cache_dir: Cache directory holding the ``games/`` subdirectory.
+        event_id: Gamma event id to check.
+
+    Returns:
+        ``True`` when the cached snapshot's status is ``"complete"``; ``False``
+        when no file exists or it is unreadable, corrupt, or incomplete.
+    """
+    path = cache_dir / GAMES_DIR_NAME / f"{event_id}.json"
+    return _read_game_file_status(path) == "complete"
+
+
+def collect_refresh_candidate_ids(
+    cache_dir: Path, refresh_all_games: bool
+) -> list[str]:
+    """Return the event ids a refresh pass should reprocess (§8 steps 4–5).
+
+    Scans ``games/*.json`` (temporary files excluded by the glob).
+    ``refresh_all_games=False`` (``--refresh-fails``) keeps every cached game
+    whose status is not ``"complete"``; ``True`` (``--refresh``) keeps all of
+    them regardless of status (§8 step 5). Files that cannot be read or decoded
+    also count as candidates — their rewrite rebuilds them anyway — so damaged
+    cache entries are never silently skipped. Ids come back sorted, keeping
+    parallel execution order deterministic (§11).
+
+    Args:
+        cache_dir: Cache directory holding the ``games/`` subdirectory.
+        refresh_all_games: Whether to reprocess every cached game (``--refresh``)
+            or only incomplete ones (``--refresh-fails``).
+
+    Returns:
+        Sorted event ids selected for the refresh pass, possibly empty when no
+        cache directory exists yet.
+    """
+    games_dir = cache_dir / GAMES_DIR_NAME
+    candidates: list[str] = []
+    for path in sorted(games_dir.glob("*.json")):
+        status = _read_game_file_status(path)
+        if refresh_all_games or status != "complete":
+            candidates.append(path.stem)
+    return candidates
+
+
+def _process_events_in_parallel(
+    events: list[schema.GammaEvent],
+    cache_dir: Path,
+    dry_run: bool,
+    concurrency: int,
+) -> None:
+    """Process one page's events with a bounded thread pool (§10).
+
+    Spec §8 step 2.3 requires a page's events to finish before the next page is
+    requested; this does that while keeping at most ``concurrency`` in-flight
+    per-event requests (default :data:`DEFAULT_CONCURRENCY`, §5). Each task owns
+    its own game object and output file, so no state is shared between workers.
+    Retry policy lives in :func:`http_get_bytes` (§10); an unrecoverable task
+    error propagates once all in-flight work has finished, letting ``main``
+    report a fatal cache I/O problem (§10).
+
+    Args:
+        events: The page's events to parse, start-price, and persist.
+        cache_dir: Cache directory holding ``games/``.
+        dry_run: Whether disk writes are disabled (spec §11).
+        concurrency: Number of in-flight per-event requests; clamped to the
+            number of events.
+
+    """
+    if not events:
+        return
+    workers = max(1, min(concurrency, len(events)))
+    logger.debug("processing {} event(s) with {} worker(s)", len(events), workers)
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(process_enumerated_event, event, cache_dir, dry_run)
+            for event in events
+        ]
+        for future in as_completed(futures):
+            future.result()  # re-raise task errors so main can report them
+
+
+def _reprocess_event_by_id(
+    event_id: str, cache_dir: Path, dry_run: bool
+) -> tuple[str, schema.Game | None]:
+    """Fetch one cached game's fresh metadata and reprocess it (§8 step 4).
+
+    The full Gamma event document is fetched **by id** — not the cached token
+    ids or markets stored in the previous snapshot — then reparsed, start-
+    priced, and rewritten atomically exactly like a normal run (T3–T5). A
+    metadata fetch failure (event gone from Gamma, malformed payload) is
+    logged per event and never aborts the pass (§10); only fatal cache I/O
+    errors escape.
+
+    Args:
+        event_id: Gamma event id of a cached game to rebuild.
+        cache_dir: Cache directory holding ``games/``.
+        dry_run: Whether disk writes are disabled (spec §11).
+
+    Returns:
+        ``(event_id, game)`` where ``game`` is the reprocessed snapshot or
+        ``None`` when its metadata could not be re-fetched.
+    """
+    try:
+        event = fetch_event_by_id(event_id)
+    except FetchError as exc:
+        logger.warning(
+            "refresh: could not re-fetch metadata for event {}: {}", event_id, exc
+        )
+        return (event_id, None)
+    return (event_id, process_enumerated_event(event, cache_dir, dry_run))
+
+
+def run_refresh_pass(
+    cache_dir: Path,
+    refresh_all_games: bool,
+    dry_run: bool,
+    concurrency: int = DEFAULT_CONCURRENCY,
+) -> None:
+    """Reprocess cached games from fresh metadata fetched by id (§8 steps 4–5).
+
+    This is the ``--refresh`` / ``--refresh-fails`` path. It never walks the
+    Gamma keyset — normal enumeration (:func:`enumerate_events`) picks up newly
+    listed events on its own runs, while this pass rebuilds whatever the cache
+    already holds. Candidate selection is deterministic (sorted ids): with
+    ``refresh_all_games=False`` (``--refresh-fails``) every cached game whose
+    status is not ``"complete"`` is reprocessed; with ``True`` (``--refresh``)
+    all of them are, regardless of status (§8 step 5).
+
+    Args:
+        cache_dir: Cache directory holding ``state.json`` and ``games/``.
+        refresh_all_games: Whether to reprocess every cached game (``--refresh``)
+            or only incomplete ones (``--refresh-fails``).
+        dry_run: Whether disk writes are disabled (spec §11); metadata is still
+            fetched so log output reflects a real refresh run.
+        concurrency: Number of in-flight per-event requests; clamped to the
+            candidate count.
+
+    Raises:
+        FetchError: Only for fatal cache-directory I/O while persisting a game;
+            per-event metadata misses are logged and the pass continues with
+            the others (§10).
+    """
+    candidates = collect_refresh_candidate_ids(
+        cache_dir, refresh_all_games=refresh_all_games
+    )
+    scope = "all cached games" if refresh_all_games else "incomplete cached games"
+    if not candidates:
+        logger.info("refresh mode ({}): nothing to reprocess", scope)
+        return
+    workers = max(1, min(concurrency, len(candidates)))
+    logger.info(
+        "refresh mode ({}): re-fetching {} event(s) by id with {} worker(s)",
+        scope,
+        len(candidates),
+        workers,
+    )
+    reprocessed = 0
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [
+            executor.submit(_reprocess_event_by_id, event_id, cache_dir, dry_run)
+            for event_id in candidates
+        ]
+        for future in as_completed(futures):
+            _, game = future.result()
+            if game is not None:
+                reprocessed += 1
+    logger.info(
+        "refresh pass complete: {} of {} event(s) reprocessed",
+        reprocessed,
+        len(candidates),
+    )
+
+
 def enumerate_events(
     cache_dir: Path,
     max_events: int | None,
     dry_run: bool,
+    concurrency: int = DEFAULT_CONCURRENCY,
 ) -> list[schema.GammaEvent]:
     """Enumerate soccer events with resumable keyset pagination.
 
@@ -1223,6 +1490,10 @@ def enumerate_events(
     atomically after each page (§7.2). Each event on a page is then processed —
     parsed and logged (T3) and, outside dry runs, start prices fetched and its
     game file written (T4) — before the next page is requested (§8 step 2.3).
+    Events backed by complete game files are skipped (§8 step 3, §9); refresh
+    passes (:func:`run_refresh_pass`) target cached games directly instead and
+    never walk the keyset here. Per-page processing runs in a thread pool of at
+    most ``concurrency`` in-flight requests (§10).
 
     When ``--max-events N`` is set, pages are requested at that size (capped
     at 50) so the stored cursor points exactly past the last counted event —
@@ -1237,6 +1508,8 @@ def enumerate_events(
         dry_run: Whether disk writes are disabled (spec §11). Enumerated events
             are only parsed and logged; start-price reads and game files are
             skipped so the T2 guarantee "no game files written" still holds.
+        concurrency: Number of in-flight per-event requests per page
+            (:data:`DEFAULT_CONCURRENCY`); clamped to the events on the page.
 
     Returns:
         The events counted toward the run's cap, in enumeration order. An
@@ -1285,9 +1558,19 @@ def enumerate_events(
             if remaining_cap is None
             else min(len(page.events), remaining_cap)
         )
-        discovered.extend(page.events[:take])
-        for event in page.events[:take]:
-            process_enumerated_event(event, cache_dir, dry_run)
+        page_events = page.events[:take]
+        discovered.extend(page_events)
+        to_process = [
+            event
+            for event in page_events
+            if not _is_complete_cached_game(cache_dir, event.id)
+        ]
+        skipped_count = len(page_events) - len(to_process)
+        if skipped_count:
+            logger.info(
+                "page: skipping {} already-complete game file(s)", skipped_count
+            )
+        _process_events_in_parallel(to_process, cache_dir, dry_run, concurrency)
         logger.debug(
             "page done: {} event(s), {} new; cursor {}",
             len(page.events),
@@ -1330,14 +1613,20 @@ def _positive_int(value: str) -> int:
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command-line arguments (spec §11).
 
-    Concurrency and refresh flags are added in T7.
+    Flag precedence is deterministic (§8 steps 3–5): with no refresh flag the
+    run enumerates and processes each event it finds, skipping events backed by
+    complete game files; ``--refresh-fails`` reprocesses only incomplete cached
+    games from metadata fetched by id; ``--refresh`` reprocesses every cached
+    game regardless of status. Refresh mode never walks the keyset in the same
+    run. When both ``--refresh`` and ``--refresh-fails`` are given,
+    ``--refresh`` wins because it is a strict superset; ``main`` logs this once.
 
     Args:
         argv: Argument list to parse; defaults to ``sys.argv[1:]``.
 
     Returns:
-        The parsed namespace with ``cache_dir``, ``max_events`` and
-        ``dry_run`` attributes.
+        The parsed namespace with ``cache_dir``, ``max_events``, ``dry_run``,
+        ``concurrency``, ``refresh``, and ``refresh_fails`` attributes.
 
     """
     parser = argparse.ArgumentParser(
@@ -1362,21 +1651,65 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="Enumerate and log without writing game files.",
     )
+    parser.add_argument(
+        "--concurrency",
+        type=_positive_int,
+        default=DEFAULT_CONCURRENCY,
+        metavar="N",
+        help=f"Number of in-flight per-event requests (default: {DEFAULT_CONCURRENCY}).",
+    )
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Reprocess every cached game regardless of status by re-fetching each "
+        "event's metadata from Gamma by id. Takes precedence over --refresh-fails.",
+    )
+    parser.add_argument(
+        "--refresh-fails",
+        action="store_true",
+        help="Reprocess only incomplete cached games, re-fetching their event "
+        "metadata from Gamma by id (markets may have been added since).",
+    )
     return parser.parse_args(argv)
 
 
 def main() -> int:
-    """CLI entry point: run one enumeration pass and report the outcome.
+    """CLI entry point: run the requested mode and report the outcome.
+
+    Without refresh flags the run walks the Gamma keyset and processes each
+    event it finds, skipping events backed by complete game files (§8 step 3).
+    With ``--refresh`` or ``--refresh-fails`` the enumeration walk is skipped
+    entirely and cached games are rebuilt from fresh metadata fetched by id
+    (§8 steps 4–5); when both flags are given ``--refresh`` wins, as documented
+    in :func:`parse_args`.
 
     Returns:
         ``0`` on success, ``1`` on a fatal fetch or state error. Only fatal
         errors (unwritable cache directory, corrupt state file) exit non-zero;
-        transient network failures are retried inside the request helpers.
+        transient network failures are retried inside the request helpers and
+        per-event metadata misses during a refresh pass are logged instead
+        (§10).
 
     """
     args = parse_args()
+    cache_dir = Path(args.cache_dir)
     try:
-        enumerate_events(Path(args.cache_dir), args.max_events, args.dry_run)
+        refresh_mode = args.refresh or args.refresh_fails
+        if refresh_mode and args.refresh and args.refresh_fails:
+            logger.info(
+                "both --refresh and --refresh-fails given; --refresh takes precedence"
+            )
+        if refresh_mode:
+            run_refresh_pass(
+                cache_dir,
+                refresh_all_games=args.refresh,
+                dry_run=args.dry_run,
+                concurrency=args.concurrency,
+            )
+        else:
+            enumerate_events(
+                cache_dir, args.max_events, args.dry_run, concurrency=args.concurrency
+            )
     except FetchError as exc:
         suffix = f" ({exc.code})" if exc.code is not None else ""
         logger.error("fatal fetch error{}: {}", suffix, exc)
