@@ -91,6 +91,7 @@ only.
 | Game files | `data/cache/polymarket/games/<event_id>.json` |
 | Default concurrency | `4` |
 | Retry attempts | `5` (429/503 only, honoring `Retry-After`) |
+| Network retry attempts | `3` (network-layer failures on idempotent GETs) |
 | Rate limits | Gamma `/events` 500 req/10 s; Data API `/v2/prices-history` 200 req/10 s |
 | HTTP client | stdlib `urllib.request`, descriptive `User-Agent` on every request |
 | CLI entry point | `uv run python src/fetch_matchlines.py` |
@@ -290,9 +291,11 @@ Field rules:
 - Retry `429` and `503` honoring `Retry-After`, with exponential backoff and
   jitter, max 5 attempts. `400`/`404` are recorded as line errors and do not
   abort the run.
-- Network exceptions are logged via `loguru` and recorded per line; the script
-  continues with other games and exits non-zero only on fatal errors (e.g.
-  unwritable cache directory).
+- Network exceptions (connection resets, TLS handshake timeouts) are retried
+  on idempotent GETs with the same exponential backoff and jitter, up to
+  `MAX_NETWORK_ATTEMPTS = 3` attempts. If all attempts fail they are logged via
+  `loguru` and recorded per line; the script continues with other games and
+  exits non-zero only on fatal errors (e.g. unwritable cache directory).
 - All logging through `loguru`; no `print`.
 
 ## 11. CLI
@@ -345,3 +348,14 @@ After implementation:
 4. `uv run ruff check . --fix`
 5. `uv run ruff check .`
 6. `uv run ty check`
+
+## 15. Revisions
+
+- **R1. Retry network-layer failures** (2026-12-08). During the T8 backfill a
+  TLS handshake to one CloudFront edge timed out after `HTTP_TIMEOUT_S` and
+  aborted the whole enumeration walk, although other edges answered the same
+  request in about a second. Idempotent GETs now retry `URLError`/`OSError`
+  with the same jittered exponential backoff used for throttling, up to
+  `MAX_NETWORK_ATTEMPTS = 3` attempts, before surfacing `network_error`
+  (see §10). Code: `src/fetch_matchlines.py` (`MAX_NETWORK_ATTEMPTS`,
+  `_backoff_delay`, `http_get_bytes`). Commit: `pending`.

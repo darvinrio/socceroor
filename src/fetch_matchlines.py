@@ -19,10 +19,13 @@ This module implements spec 001 tasks **T2–T8**:
   the game-level ``status`` is finalized after start prices are fetched
   (§7.3 field rules).
 * T6 — retry/backoff policy (§10): at most :data:`MAX_HTTP_ATTEMPTS` attempts
-  per request, retries limited to HTTP ``429``/``503`` with ``Retry-After``
-  honored on top of exponential backoff and jitter. Every failed request is
-  logged via loguru and carries a machine-readable code, so one line records
-  its own error while the run continues with the others (§7.3 ``error``, §10).
+  per request for throttling responses, retries limited to HTTP ``429``/``503``
+  with ``Retry-After`` honored on top of exponential backoff and jitter; network
+  exceptions (e.g. TLS handshake timeouts) are retried on idempotent GETs up to
+  :data:`MAX_NETWORK_ATTEMPTS` attempts with the same backoff. Every failed
+  request is logged via loguru and carries a machine-readable code, so one line
+  records its own error while the run continues with the others (§7.3
+  ``error``, §10).
 
 * T7 — refresh flags and concurrency (§8 steps 4–5, §11): ``--refresh`` /
   ``--refresh-fails`` reprocess cached games by re-fetching each event's full
@@ -126,6 +129,16 @@ MAX_HTTP_ATTEMPTS = 5
 """Maximum attempts per request before giving up (§5, §10). Retries apply only
 to the statuses in :data:`RETRYABLE_HTTP_STATUSES`; every other failure is
 recorded — per line when it belongs to a game — instead of stalling the run."""
+
+MAX_NETWORK_ATTEMPTS = 3
+"""Maximum attempts per request when the failure is at the network layer.
+
+TLS handshakes to individual CDN edges can stall (observed as ``The handshake
+operation timed out``) while other edges answer in about a second, and the
+GETs are idempotent, so the request is retried with backoff. Kept below
+:data:`MAX_HTTP_ATTEMPTS` because a stalled attempt may burn the full
+:data:`HTTP_TIMEOUT_S`.
+"""
 
 RETRYABLE_HTTP_STATUSES = frozenset({429, 503})
 """HTTP status codes eligible for retry with backoff (§5, §10): throttling
@@ -248,13 +261,27 @@ def _parse_retry_after(header_value: str | None) -> float | None:
     return max(0.0, (when - datetime.now(UTC)).total_seconds())
 
 
+def _backoff_delay(attempt: int) -> float:
+    """Compute the jittered exponential backoff before retrying (§10).
+
+    Args:
+        attempt: One-based number of the attempt that just failed.
+
+    Returns:
+        Seconds to sleep: :data:`HTTP_BACKOFF_BASE_S` doubled per attempt,
+        with uniform jitter over its lower half.
+
+    """
+    backoff = HTTP_BACKOFF_BASE_S * float(2 ** (attempt - 1))
+    return random.uniform(backoff / 2.0, backoff)
+
+
 def _retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:
     """Compute the delay before retrying a throttled request (§10).
 
     Honors the server's ``Retry-After`` header when present — clamped to
     :data:`RETRY_AFTER_MAX_S` so a pathological value cannot stall the run —
-    otherwise exponential backoff from :data:`HTTP_BACKOFF_BASE_S` (doubling on
-    every attempt) with uniform jitter.
+    otherwise falls back to :func:`_backoff_delay`.
 
     Args:
         exc: The throttling HTTP response currently being retried.
@@ -267,8 +294,7 @@ def _retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:
     retry_after = _parse_retry_after(exc.headers.get("Retry-After"))
     if retry_after is not None:
         return min(retry_after, RETRY_AFTER_MAX_S)
-    backoff = HTTP_BACKOFF_BASE_S * float(2 ** (attempt - 1))
-    return random.uniform(backoff / 2.0, backoff)
+    return _backoff_delay(attempt)
 
 
 def _http_error_code(status: int, exhausted: bool) -> str:
@@ -291,12 +317,15 @@ def http_get_bytes(url: str) -> bytes:
     """Perform a GET request and return the raw response body (§10).
 
     Retry policy (§5, §10): at most :data:`MAX_HTTP_ATTEMPTS` attempts per
-    request. Only the throttling statuses in :data:`RETRYABLE_HTTP_STATUSES`
-    (``429``/``503``) are retried; those waits honor ``Retry-After`` on top of
-    exponential backoff with jitter. Everything else — other HTTP statuses,
-    network exceptions — surfaces immediately as a :class:`FetchError` carrying
-    a machine-readable code, so callers record per-line errors (§7.3) while the
-    run continues with the remaining lines and games (§10).
+    request for throttling responses and at most :data:`MAX_NETWORK_ATTEMPTS`
+    for network-layer failures. The statuses in
+    :data:`RETRYABLE_HTTP_STATUSES` (``429``/``503``) are retried honoring
+    ``Retry-After`` on top of exponential backoff with jitter; network
+    exceptions (connection resets, TLS handshake timeouts) are retried with the
+    same backoff because the GETs are idempotent and a stalled CDN edge is
+    usually transient. Everything else surfaces as a :class:`FetchError`
+    carrying a machine-readable code, so callers record per-line errors (§7.3)
+    while the run continues with the remaining lines and games (§10).
 
     Args:
         url: Absolute HTTPS URL to request.
@@ -331,11 +360,23 @@ def http_get_bytes(url: str) -> bytes:
                     code=_http_error_code(exc.code, exhausted=retryable_status),
                 ) from exc
         except (urllib.error.URLError, OSError) as exc:
-            # Network exceptions are not retried (§5 limits retries to 429/503);
-            # they are logged where caught and recorded per line instead (§10).
-            raise FetchError(
-                f"request to {url} failed: {exc}", code=ERROR_CODE_NETWORK
-            ) from exc
+            # The GETs are idempotent, and a stalled TLS handshake to one CDN
+            # edge is transient, so retry before recording the error (§10).
+            if attempt < MAX_NETWORK_ATTEMPTS:
+                delay = _backoff_delay(attempt)
+                logger.warning(
+                    "network error from {}: {}; retrying in {:.1f}s (attempt {}/{})",
+                    url,
+                    exc,
+                    delay,
+                    attempt + 1,
+                    MAX_NETWORK_ATTEMPTS,
+                )
+                time.sleep(delay)
+            else:
+                raise FetchError(
+                    f"request to {url} failed: {exc}", code=ERROR_CODE_NETWORK
+                ) from exc
     raise FetchError(
         f"unreachable: exhausted retries for {url}"  # defensive; every path returns or raises
     )
