@@ -1,11 +1,17 @@
 """One-off, resumable fetch of Polymarket soccer moneyline snapshots (spec 001).
 
-This module currently implements **T2 only**: Gamma ``/events/keyset``
-enumeration with a resumable, atomically persisted cursor in
-``data/cache/polymarket/state.json``. Later tasks of spec 001 extend this
-file:
+This module implements spec 001 tasks **T2–T3**:
 
-* T3 — event parsing (teams, kickoff, moneyline mapping).
+* T2 — Gamma ``/events/keyset`` enumeration with a resumable, atomically
+  persisted cursor in ``data/cache/polymarket/state.json``.
+* T3 — event parsing: home/away teams from ``"A vs. B"`` titles (with suffix
+  stripping), kickoff derivation via the ``gameStartTime`` → ``startTime`` →
+  ``eventDate`` chain, and moneyline market mapping onto the home/away/draw
+  lines (§6.3, §8 step 3). Parsing is side-effect free; every enumerated
+  event is parsed and logged, but no game files are written yet.
+
+Later tasks of spec 001 extend this file:
+
 * T4 — Data API ``as_of`` price fetches and per-game JSON files.
 * T5 — resolution derivation and game status.
 * T6 — full retry/backoff policy with ``Retry-After`` support.
@@ -23,13 +29,17 @@ Because the script is executed directly, Python puts ``src/`` on
 from __future__ import annotations
 
 import argparse
+import ast
 import os
+import re
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Literal
 
 import msgspec
 from loguru import logger
@@ -76,6 +86,31 @@ enumeration to survive Cloudflare hiccups."""
 
 RETRY_DELAY_S = 1.0
 """Fixed delay between attempts (replaced by exponential backoff in T6)."""
+
+MONEYLINE_MARKET_TYPE = "moneyline"
+"""``sportsMarketType`` value identifying the markets mapped to game lines."""
+
+TEAM_SEPARATOR_RE = re.compile(r"\s+vs\.?\s+", re.IGNORECASE)
+"""Regex splitting a ``"A vs. B"`` event title into home and away halves."""
+
+TITLE_SUFFIX_RE = re.compile(r"\s+-\s+[A-Za-z]+(?:[ ][A-Za-z]+)*\s*$")
+"""Trailing suffix segment (``" - More Markets"``, ``" - Player Props"`` …) to
+strip from titles before team parsing; words only, so a hyphen inside a team
+name or score is never matched."""
+
+DRAW_KEYWORD_RE = re.compile(r"\bdraw\b", re.IGNORECASE)
+"""Regex marking moneyline questions about draws
+(``"Will A vs. B end in a draw?"``)."""
+
+MARKET_START_TIME_FORMAT = "%Y-%m-%d %H:%M:%S%z"
+"""Gamma market ``gameStartTime`` layout (§6.3 rule 1)."""
+
+LINE_KEYS: tuple[schema.LineKey, ...] = ("home", "away", "draw")
+"""The three moneyline lines of a game, in canonical output order."""
+
+
+KickoffSource = Literal["gameStartTime", "startTime", "eventDate"]
+"""Which metadata source produced a kickoff instant (§6.3 rules 1–3)."""
 
 
 class FetchError(RuntimeError):
@@ -249,19 +284,407 @@ def save_state(state: schema.State, cache_dir: Path) -> None:
         raise FetchError(f"could not write state file in {cache_dir}: {exc}") from exc
 
 
+# ---------------------------------------------------------------------------
+# Event parsing (spec §6.3, §8 step 3; T3)
+# ---------------------------------------------------------------------------
+
+
+def _normalize_team(text: str) -> str:
+    """Normalize team or question text for substring matching.
+
+    Accents are folded (``"Cúcuta"`` → ``"cucuta"``, ``"München"`` →
+    ``"munchen"``), casing is lowered, and whitespace is collapsed so market
+    questions compare reliably against titles that may use slightly different
+    spellings.
+
+    Args:
+        text: Raw text to normalize.
+
+    Returns:
+        The normalized text; empty when the input was blank.
+
+    """
+    decomposed = unicodedata.normalize("NFKD", text)
+    stripped = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    return " ".join(stripped.split()).lower()
+
+
+def _strip_title_suffixes(title: str) -> str:
+    """Strip trailing suffix segments from an event title.
+
+    Titles look like ``"Arsenal vs. Chelsea - More Markets"``; the suffix is
+    removed so team parsing sees only ``"A vs. B"`` (§7.3). Suffixes are words
+    only (no digits, no hyphens inside a segment), and stripping repeats until
+    no further suffix matches, covering stacked suffixes such as
+    ``"- More Markets - Player Props"``.
+
+    Args:
+        title: Raw event title.
+
+    Returns:
+        The title with trailing suffix segments removed.
+
+    """
+    stripped = title.rstrip()
+    while True:
+        match = TITLE_SUFFIX_RE.search(stripped)
+        if match is None:
+            return stripped
+        stripped = stripped[: match.start()].rstrip()
+
+
+def parse_title(title: str | None) -> tuple[str | None, str | None]:
+    """Parse home and away team names from an event title (§7.3).
+
+    Expected pattern: ``"A vs. B"`` (the separator accepts a missing period),
+    with trailing suffixes such as ``"- More Markets"`` stripped first.
+
+    Args:
+        title: Raw event title, or ``None`` when the API omitted it.
+
+    Returns:
+        ``(home, away)`` on success, otherwise ``(None, None)`` when the title
+        is missing or does not contain a usable ``"A vs. B"`` pattern.
+
+    """
+    if not title or not title.strip():
+        return (None, None)
+    cleaned = _strip_title_suffixes(title.strip())
+    parts = TEAM_SEPARATOR_RE.split(cleaned, maxsplit=1)
+    if len(parts) < 2:
+        return (None, None)
+    home = parts[0].strip()
+    away = parts[1].strip()
+    if not home or not away:
+        return (None, None)
+    return (home, away)
+
+
+def _decode_string_array(text: str | None) -> list[str] | None:
+    """Decode a Gamma JSON-encoded string array.
+
+    Fields like ``outcomes`` and ``clobTokenIds`` arrive as strings; older
+    payloads are sometimes Python-repr style (`'Yes', 'No'`), so decoding
+    falls back to :func:`ast.literal_eval`.
+
+    Args:
+        text: JSON (or repr) encoded array string, or ``None``/blank.
+
+    Returns:
+        The list of strings, or ``None`` when the input is missing, blank, or
+        not an array (or tuple) of strings.
+
+    """
+    if text is None or not text.strip():
+        return None
+    try:
+        decoded = msgspec.json.decode(text, type=list[str])
+    except (msgspec.ValidationError, ValueError):
+        try:
+            fallback = ast.literal_eval(text.strip())
+        except (SyntaxError, ValueError, TypeError):
+            return None
+        if isinstance(fallback, (list, tuple)) and all(
+            isinstance(item, str) for item in fallback
+        ):
+            return [str(item) for item in fallback]
+        return None
+    return decoded
+
+
+def _to_aware_utc(parsed: datetime) -> datetime:
+    """Return a naive datetime as UTC, or convert an aware one to UTC.
+
+    Args:
+        parsed: A possibly naive ``datetime``.
+
+    Returns:
+        The same instant with ``tzinfo=UTC`` (naive inputs are assumed to be
+        already in UTC).
+
+    """
+    return (
+        parsed.replace(tzinfo=UTC) if parsed.tzinfo is None else parsed.astimezone(UTC)
+    )
+
+
+def _format_utc(parsed: datetime) -> str:
+    """Format a datetime as ISO 8601 UTC with a ``Z`` suffix (§7.3 style).
+
+    Args:
+        parsed: Any aware or naive datetime; converted to UTC first.
+
+    Returns:
+        An ISO 8601 string such as ``"2026-11-10T03:55:22Z"`` (microseconds
+        dropped).
+
+    """
+    return (
+        parsed.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    )
+
+
+def _parse_tz_aware(raw: str | None) -> datetime | None:
+    """Parse a Gamma timestamp string into an aware UTC datetime.
+
+    Both the market layout ``"YYYY-MM-DD HH:MM:SS+00"`` (§6.3 rule 1) and ISO
+    8601 (rule 2) are accepted; naive values are assumed to be UTC.
+
+    Args:
+        raw: Timestamp string, or ``None``/blank.
+
+    Returns:
+        The parsed aware datetime, or ``None`` when unparseable.
+
+    """
+    if raw is None or not raw.strip():
+        return None
+    text = raw.strip()
+    try:
+        parsed = datetime.strptime(text, MARKET_START_TIME_FORMAT)
+    except ValueError:
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    return _to_aware_utc(parsed)
+
+
+def _parse_event_date_only(raw: str | None) -> datetime | None:
+    """Parse a date-only ``eventDate`` as midnight UTC (§6.3 rule 3).
+
+    Args:
+        raw: Date string in ISO format, or ``None``/blank.
+
+    Returns:
+        A ``00:00Z`` datetime on that day, or ``None`` when unparseable.
+
+    """
+    if raw is None or not raw.strip():
+        return None
+    try:
+        parsed = date.fromisoformat(raw.strip())
+    except ValueError:
+        return None
+    return datetime(parsed.year, parsed.month, parsed.day, tzinfo=UTC)
+
+
+def _moneyline_markets(event: schema.GammaEvent) -> list[schema.GammaMarket]:
+    """Return an event's moneyline markets in a deterministic order.
+
+    Only ``sportsMarketType == "moneyline"`` markets are considered (§8 step
+    3.1); other market types are out of scope for this project. Sorting by
+    numeric id (when ids are digits) makes candidate selection stable across
+    runs.
+
+    Args:
+        event: The event whose markets should be filtered and ordered.
+
+    Returns:
+        Moneyline markets sorted by id, possibly empty.
+
+    """
+    moneyline = [
+        market
+        for market in event.markets
+        if market.sports_market_type == MONEYLINE_MARKET_TYPE
+    ]
+    return sorted(moneyline, key=lambda market: (market.id.isdigit(), market.id))
+
+
+def _classify_moneyline_question(
+    question_norm: str, home_norm: str, away_norm: str
+) -> schema.LineKey | None:
+    """Map one moneyline market's normalized question to a line (§8 step 3.2).
+
+    Questions look like ``"Will <team> win on <date>?"`` or ``"Will <team A> vs.
+    <team B> end in a draw?"``. Classification prefers the team name that is
+    present in the question; when neither team matches, a ``draw`` keyword
+    still identifies the draw line — its own question text asserts it, so this
+    is not a guess even when title parsing failed and team names are unknown.
+
+    Args:
+        question_norm: The market question, already normalized by
+            :func:`_normalize_team`; empty disables classification.
+        home_norm: Normalized home team name (empty when unparsable).
+        away_norm: Normalized away team name (empty when unparsable).
+
+    Returns:
+        The matched line key, or ``None`` when the market matches no line and
+        should be flagged as unmatched rather than guessed.
+
+    """
+    if not question_norm:
+        return None
+    home_present = bool(home_norm and home_norm in question_norm)
+    away_present = bool(away_norm and away_norm in question_norm)
+    if home_present != away_present:
+        return "home" if home_present else "away"
+    if DRAW_KEYWORD_RE.search(question_norm):
+        return "draw"
+    return None
+
+
+def _yes_token_id(market: schema.GammaMarket) -> str | None:
+    """Return the CLOB token id of a moneyline market's Yes outcome (§8 step 3.3).
+
+    The Yes index in ``outcomes`` is used to pick the aligned entry from
+    ``clobTokenIds``; the No token is never needed because resolution reads
+    the Yes price consistently (spec §6.4).
+
+    Args:
+        market: The moneyline market to extract a token from.
+
+    Returns:
+        The Yes token id, or ``None`` when outcomes/token ids are missing,
+        misaligned, or contain no ``"Yes"`` entry.
+
+    """
+    outcomes = _decode_string_array(market.outcomes)
+    tokens = _decode_string_array(market.clob_token_ids)
+    if not outcomes or not tokens or len(outcomes) != len(tokens):
+        return None
+    for index, label in enumerate(outcomes):
+        if label.strip().lower() == "yes":
+            return tokens[index]
+    return None
+
+
+def _derive_kickoff(
+    event: schema.GammaEvent, moneyline_markets: list[schema.GammaMarket]
+) -> tuple[str | None, KickoffSource | None]:
+    """Derive the kickoff instant per §6.3 and report which source was used.
+
+    Priority order: moneyline market ``gameStartTime``, then event
+    ``startTime``, then date-only ``eventDate`` (00:00 UTC). The first parseable
+    value wins; all values are converted to UTC.
+
+    Args:
+        event: The event being parsed.
+        moneyline_markets: Its moneyline markets, in deterministic order.
+
+    Returns:
+        ``(kickoff ISO 8601 UTC or None, source used or None)``.
+
+    """
+    for market in moneyline_markets:
+        parsed = _parse_tz_aware(market.game_start_time)
+        if parsed is not None:
+            return (_format_utc(parsed), "gameStartTime")
+    parsed = _parse_tz_aware(event.start_time)
+    if parsed is not None:
+        return (_format_utc(parsed), "startTime")
+    date_parsed = _parse_event_date_only(event.event_date)
+    if date_parsed is not None:
+        return (_format_utc(date_parsed), "eventDate")
+    return (None, None)
+
+
+def parse_event(
+    event: schema.GammaEvent,
+) -> tuple[schema.Game, KickoffSource | None]:
+    """Parse one Gamma event into the game-file skeleton of §7.3 (T3).
+
+    Fills in title-derived teams (:func:`parse_title`), kickoff with its
+    source (§6.3), the moneyline-to-line mapping with Yes token ids (§8 step
+    3), and a ``notes`` entry for every anomaly: unparseable titles, missing or
+    unmatched lines (flagged, never guessed — §13), date-only kickoffs, and no
+    kickoff at all. Score, end flag, and finished timestamp are copied through
+    from the event; start prices and resolution arrive in T4/T5, so ``fetched_at``
+    stays unset and ``status`` remains its default ``"incomplete"``.
+
+    Args:
+        event: A decoded Gamma event for one soccer match.
+
+    Returns:
+        ``(game, kickoff source)`` where the game holds every §7.3 field known
+        at this stage and the source is only used for dry-run logging (it is
+        not part of the persisted contract).
+
+    """
+    game = schema.Game(
+        event_id=event.id,
+        slug=event.slug,
+        title=event.title,
+        score=event.score,
+        ended=bool(event.ended),
+        finished_timestamp=event.finished_timestamp,
+    )
+
+    home_raw, away_raw = parse_title(event.title)
+    game.home = home_raw
+    game.away = away_raw
+    if home_raw is None or away_raw is None:
+        game.notes.append(
+            "could not parse home/away teams from title (expected 'A vs. B')"
+        )
+    home_norm = _normalize_team(home_raw) if home_raw else ""
+    away_norm = _normalize_team(away_raw) if away_raw else ""
+
+    moneyline_markets = _moneyline_markets(event)
+    matched: dict[schema.LineKey, schema.GammaMarket] = {}
+    for market in moneyline_markets:
+        line_key = _classify_moneyline_question(
+            _normalize_team(market.question or ""), home_norm, away_norm
+        )
+        if line_key is not None and line_key not in matched:
+            matched[line_key] = market  # deterministic pick; markets are sorted
+
+    for key in LINE_KEYS:
+        market = matched.get(key)
+        if market is None:
+            game.lines[key] = schema.Line()
+            game.notes.append(
+                f"no moneyline market matched the {key} line; left null (not guessed)"
+            )
+            continue
+        token_id = _yes_token_id(market)
+        game.lines[key] = schema.Line(market_id=market.id, token_id=token_id)
+        if token_id is None:
+            game.notes.append(
+                f"{key}: market {market.id} did not expose a 'Yes' outcome token"
+            )
+
+    kickoff, source = _derive_kickoff(event, moneyline_markets)
+    game.kickoff = kickoff
+    if kickoff is None:
+        game.notes.append(
+            "no kickoff timestamp found in event or moneyline market metadata"
+        )
+    elif source == "eventDate":
+        game.notes.append("kickoff derived from date-only eventDate; assumed 00:00 UTC")
+
+    return (game, source)
+
+
 def _log_event(event: schema.GammaEvent) -> None:
-    """Log one enumerated event at INFO level.
+    """Log one enumerated event together with its parsed summary (T3).
+
+    The summary line carries the event id, title, parsed home/away teams, the
+    kickoff timestamp and its source, and the market/token ids mapped onto each
+    line; every anomaly note follows on its own line. Parsing is side-effect
+    free, so this runs in every mode without touching game files (§11).
 
     Args:
         event: The event to log.
 
     """
+    game, kickoff_source = parse_event(event)
     logger.info(
-        "enumerated event {} | {} | slug={}",
-        event.id,
-        event.title or "<no title>",
-        event.slug or "<no slug>",
+        "parsed event {} | title={} | home={} | away={} | kickoff={} (source={}) | lines {}",
+        game.event_id,
+        game.title or "<no title>",
+        game.home or "<unparsed title>",
+        game.away or "<unparsed title>",
+        game.kickoff or "<none found>",
+        kickoff_source or "<none>",
+        "; ".join(
+            f"{key} market={line.market_id or 'none'} token={line.token_id or 'none'}"
+            for key, line in game.lines.items()
+        ),
     )
+    for note in game.notes:
+        logger.info("event {} — note: {}", game.event_id, note)
 
 
 def enumerate_events(
@@ -274,8 +697,9 @@ def enumerate_events(
     Follows spec §8 steps 1–2: resume from the persisted cursor when present,
     fetch pages until enumeration is complete or ``max_events`` is reached,
     append every discovered event id to the state, and persist the new cursor
-    atomically after each page (§7.2). Events are logged but otherwise
-    ignored in this task; parsing and game files arrive in T3/T4.
+    atomically after each page (§7.2). Each event is parsed (T3) and logged;
+    game files arrive in T4, so no game data is written here regardless of the
+    ``dry_run`` flag.
 
     When ``--max-events N`` is set, pages are requested at that size (capped
     at 50) so the stored cursor points exactly past the last counted event —
@@ -288,9 +712,8 @@ def enumerate_events(
         max_events: Cap on events enumerated in this run, or ``None`` for no
             cap.
         dry_run: Whether game processing is disabled (spec §11). Enumerated
-            events are only logged in this task and no game files are ever
-            written here; the flag guards that promise once T3/T4 add game
-            processing.
+            events are only parsed and logged; the flag guards that promise
+            once T4 adds game files.
 
     Returns:
         The events counted toward the run's cap, in enumeration order. An
@@ -382,7 +805,7 @@ def _positive_int(value: str) -> int:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse the command-line arguments (spec §11, T2 subset).
+    """Parse the command-line arguments (spec §11).
 
     Concurrency and refresh flags are added in T7.
 
@@ -395,7 +818,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     """
     parser = argparse.ArgumentParser(
-        description="Enumerate Polymarket soccer moneyline events (T2 of spec 001).",
+        description="Enumerate Polymarket soccer moneyline events (spec 001).",
     )
     parser.add_argument(
         "--cache-dir",
