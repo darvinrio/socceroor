@@ -18,11 +18,15 @@ This module implements spec 001 tasks **T2–T8**:
   ``resolution_status``/``closed_time``, with per-line notes for anomalies;
   the game-level ``status`` is finalized after start prices are fetched
   (§7.3 field rules).
-* T6 — retry/backoff policy (§10): at most :data:`MAX_HTTP_ATTEMPTS` attempts
-  per request for throttling responses, retries limited to HTTP ``429``/``503``
-  with ``Retry-After`` honored on top of exponential backoff and jitter; network
-  exceptions (e.g. TLS handshake timeouts) are retried on idempotent GETs up to
-  :data:`MAX_NETWORK_ATTEMPTS` attempts with the same backoff. Every failed
+* T6 — retry/backoff policy (§10; spec 002 T1): at most
+  :data:`MAX_HTTP_ATTEMPTS` attempts per request for throttling responses,
+  retries limited to HTTP ``429``/``503`` with ``Retry-After`` honored on top
+  of exponential backoff and jitter; network exceptions (e.g. TLS handshake
+  timeouts via ``URLError``/``OSError``/``TimeoutError``/
+  ``http.client.HTTPException``) are retried on idempotent GETs until the
+  wall-clock :data:`DEFAULT_NETWORK_RETRY_BUDGET_S` budget
+  (``--network-retry-budget``) is spent, with the same capped backoff. The
+  throttling and network budgets have independent counters. Every failed
   request is logged via loguru and carries a machine-readable code, so one line
   records its own error while the run continues with the others (§7.3
   ``error``, §10).
@@ -51,6 +55,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import http.client
 import os
 import random
 import re
@@ -126,18 +131,21 @@ DEFAULT_CONCURRENCY = 4
 and Data API rate limits are comfortably respected at default settings."""
 
 MAX_HTTP_ATTEMPTS = 5
-"""Maximum attempts per request before giving up (§5, §10). Retries apply only
-to the statuses in :data:`RETRYABLE_HTTP_STATUSES`; every other failure is
-recorded — per line when it belongs to a game — instead of stalling the run."""
+"""Maximum throttling attempts per request before giving up (§5, §10; spec 002
+§7). Retries apply only to the statuses in :data:`RETRYABLE_HTTP_STATUSES`,
+and this counter is independent of the network retry budget; every other
+failure is recorded — per line when it belongs to a game — instead of stalling
+the run."""
 
-MAX_NETWORK_ATTEMPTS = 3
-"""Maximum attempts per request when the failure is at the network layer.
+DEFAULT_NETWORK_RETRY_BUDGET_S = 300
+"""Default wall-clock budget, in seconds, for retrying network-layer failures
+(spec 002 §5, §7, §11; ``--network-retry-budget``).
 
-TLS handshakes to individual CDN edges can stall (observed as ``The handshake
-operation timed out``) while other edges answer in about a second, and the
-GETs are idempotent, so the request is retried with backoff. Kept below
-:data:`MAX_HTTP_ATTEMPTS` because a stalled attempt may burn the full
-:data:`HTTP_TIMEOUT_S`.
+Measured with :func:`time.monotonic` from the first attempt of one request,
+independently of the throttling counter for HTTP ``429``/``503`` responses.
+The budget spans DNS/CDN-edge rotation, which a fixed three-attempt budget
+did not (spec 002 §6). ``0`` retries network failures indefinitely; Ctrl-C
+still stops the run.
 """
 
 RETRYABLE_HTTP_STATUSES = frozenset({429, 503})
@@ -147,6 +155,11 @@ without being retried or aborting the run (§10)."""
 
 HTTP_BACKOFF_BASE_S = 1.0
 """Base delay of the exponential backoff; it doubles on every retry attempt."""
+
+HTTP_BACKOFF_MAX_S = 30.0
+"""Ceiling for the exponential backoff, in seconds (spec 002 §5, §7), so a
+long network outage is polled at most every :data:`HTTP_BACKOFF_MAX_S` seconds
+against the jittered delay."""
 
 RETRY_AFTER_MAX_S = 30.0
 """Safety ceiling applied to a server-provided ``Retry-After`` wait, so a
@@ -268,12 +281,42 @@ def _backoff_delay(attempt: int) -> float:
         attempt: One-based number of the attempt that just failed.
 
     Returns:
-        Seconds to sleep: :data:`HTTP_BACKOFF_BASE_S` doubled per attempt,
-        with uniform jitter over its lower half.
+        Seconds to sleep: :data:`HTTP_BACKOFF_BASE_S` doubled per attempt and
+        capped at :data:`HTTP_BACKOFF_MAX_S` (spec 002 §7), with uniform
+        jitter over the capped value's lower half.
 
     """
-    backoff = HTTP_BACKOFF_BASE_S * float(2 ** (attempt - 1))
-    return random.uniform(backoff / 2.0, backoff)
+    capped = HTTP_BACKOFF_BASE_S
+    for _ in range(attempt - 1):
+        capped *= 2.0
+        if capped >= HTTP_BACKOFF_MAX_S:
+            capped = HTTP_BACKOFF_MAX_S
+            break
+    return random.uniform(capped / 2.0, capped)
+
+
+def _network_error_errno(exc: OSError | http.client.HTTPException) -> int | None:
+    """Return the ``errno`` carried by a network-layer failure, when present.
+
+    ``URLError`` wraps the underlying ``OSError`` as its ``reason`` (for
+    example a ``TimeoutError`` with ``errno`` 110 from a stalled TLS handshake)
+    while its own ``errno`` is usually ``None``, so the reason is unwrapped.
+    ``http.client.HTTPException`` failures carry no ``errno`` and yield ``None``.
+
+    Args:
+        exc: The network-layer exception being logged.
+
+    Returns:
+        The failure's ``errno``, or ``None`` when it has none.
+
+    """
+    if isinstance(exc, OSError) and exc.errno is not None:
+        return exc.errno
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, OSError):
+            return reason.errno
+    return None
 
 
 def _retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:
@@ -291,7 +334,10 @@ def _retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:
         Seconds to sleep before the next attempt.
 
     """
-    retry_after = _parse_retry_after(exc.headers.get("Retry-After"))
+    headers = exc.headers
+    retry_after = _parse_retry_after(
+        headers.get("Retry-After") if headers is not None else None
+    )
     if retry_after is not None:
         return min(retry_after, RETRY_AFTER_MAX_S)
     return _backoff_delay(attempt)
@@ -313,73 +359,115 @@ def _http_error_code(status: int, exhausted: bool) -> str:
     return f"http_{status}{'_exhausted' if exhausted else ''}"
 
 
-def http_get_bytes(url: str) -> bytes:
-    """Perform a GET request and return the raw response body (§10).
+def http_get_bytes(
+    url: str, network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S
+) -> bytes:
+    """Perform a GET request and return the raw response body (§10; spec 002 T1).
 
-    Retry policy (§5, §10): at most :data:`MAX_HTTP_ATTEMPTS` attempts per
-    request for throttling responses and at most :data:`MAX_NETWORK_ATTEMPTS`
-    for network-layer failures. The statuses in
-    :data:`RETRYABLE_HTTP_STATUSES` (``429``/``503``) are retried honoring
-    ``Retry-After`` on top of exponential backoff with jitter; network
-    exceptions (connection resets, TLS handshake timeouts) are retried with the
-    same backoff because the GETs are idempotent and a stalled CDN edge is
-    usually transient. Everything else surfaces as a :class:`FetchError`
-    carrying a machine-readable code, so callers record per-line errors (§7.3)
-    while the run continues with the remaining lines and games (§10).
+    Retry policy (§5, §10; spec 002 §7): throttling and network failures have
+    independent counters. The statuses in :data:`RETRYABLE_HTTP_STATUSES`
+    (``429``/``503``) are retried at most :data:`MAX_HTTP_ATTEMPTS` throttling
+    attempts, honoring ``Retry-After`` on top of exponential backoff with
+    jitter. Network-layer failures — ``URLError``, ``OSError`` (including
+    ``ssl.SSLError`` and connection resets), ``TimeoutError``, and
+    ``http.client.HTTPException`` — are retried with the same capped backoff
+    (:data:`HTTP_BACKOFF_MAX_S`) until the wall-clock ``network_retry_budget_s``
+    budget measured from the first attempt is spent, because the GETs are
+    idempotent and a stalled CDN edge is usually transient but may need
+    minutes of DNS/edge rotation to clear (spec 002 §6). A budget of ``0``
+    retries network failures indefinitely. Everything else surfaces as a
+    :class:`FetchError` carrying a machine-readable code, so callers record
+    per-line errors (§7.3) while the run continues with the remaining lines
+    and games (§10); a failed page fetch exits the walk only after its budget
+    is spent, and the failure message states the cache is resumable.
 
     Args:
         url: Absolute HTTPS URL to request.
+        network_retry_budget_s: Wall-clock budget in seconds for network-layer
+            retries of this one request; ``0`` retries indefinitely.
 
     Raises:
-        FetchError: After retries are exhausted or on a non-retryable failure;
-            its ``code`` attribute carries the machine-readable reason (e.g.
-            ``"http_404"`` or ``"network_error"``).
+        FetchError: After the relevant budget is exhausted or on a
+            non-retryable failure; its ``code`` attribute carries the
+            machine-readable reason (e.g. ``"http_404"``,
+            ``"http_429_exhausted"``, or ``"network_error"``).
 
     """
-    for attempt in range(1, MAX_HTTP_ATTEMPTS + 1):
+    started_at = time.monotonic()
+    deadline = (
+        None if network_retry_budget_s == 0 else started_at + network_retry_budget_s
+    )
+    throttle_failures = 0
+    network_failures = 0
+    attempt = 0
+    while True:
+        attempt += 1
         request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         try:
             with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
                 return response.read()
         except urllib.error.HTTPError as exc:
+            throttle_failures += 1
             retryable_status = exc.code in RETRYABLE_HTTP_STATUSES
-            if retryable_status and attempt < MAX_HTTP_ATTEMPTS:
-                delay = _retry_delay(exc, attempt)
+            if retryable_status and throttle_failures < MAX_HTTP_ATTEMPTS:
+                delay = _retry_delay(exc, throttle_failures)
+                elapsed_s = time.monotonic() - started_at
                 logger.warning(
-                    "HTTP {} from {}; retrying in {:.1f}s (attempt {}/{})",
+                    "HTTP {} from {}: {} after {:.1f}s elapsed "
+                    "(attempt {}, throttle failure {}/{}); retrying in {:.1f}s",
                     exc.code,
                     url,
-                    delay,
-                    attempt + 1,
+                    type(exc).__name__,
+                    elapsed_s,
+                    attempt,
+                    throttle_failures,
                     MAX_HTTP_ATTEMPTS,
-                )
-                time.sleep(delay)
-            else:
-                raise FetchError(
-                    f"HTTP {exc.code} from {url}",
-                    code=_http_error_code(exc.code, exhausted=retryable_status),
-                ) from exc
-        except (urllib.error.URLError, OSError) as exc:
-            # The GETs are idempotent, and a stalled TLS handshake to one CDN
-            # edge is transient, so retry before recording the error (§10).
-            if attempt < MAX_NETWORK_ATTEMPTS:
-                delay = _backoff_delay(attempt)
-                logger.warning(
-                    "network error from {}: {}; retrying in {:.1f}s (attempt {}/{})",
-                    url,
-                    exc,
                     delay,
-                    attempt + 1,
-                    MAX_NETWORK_ATTEMPTS,
                 )
                 time.sleep(delay)
-            else:
+                continue
+            elapsed_s = time.monotonic() - started_at
+            raise FetchError(
+                f"HTTP {exc.code} from {url} failed after {attempt} attempt(s) "
+                f"over {elapsed_s:.1f}s; cache is resumable and a rerun "
+                "continues from the saved cursor",
+                code=_http_error_code(exc.code, exhausted=retryable_status),
+            ) from exc
+        except (
+            urllib.error.URLError,
+            OSError,
+            TimeoutError,
+            http.client.HTTPException,
+        ) as exc:
+            # The GETs are idempotent, and a stalled TLS handshake to one CDN
+            # edge is transient, so retry until the time budget is spent (§10;
+            # spec 002 §7). Throttling failures above keep their own counter.
+            network_failures += 1
+            now = time.monotonic()
+            elapsed_s = now - started_at
+            if deadline is not None and now >= deadline:
                 raise FetchError(
-                    f"request to {url} failed: {exc}", code=ERROR_CODE_NETWORK
+                    f"request to {url} failed after {elapsed_s:.1f}s "
+                    f"({type(exc).__name__}: {exc}); cache is resumable and a "
+                    "rerun continues from the saved cursor",
+                    code=ERROR_CODE_NETWORK,
                 ) from exc
-    raise FetchError(
-        f"unreachable: exhausted retries for {url}"  # defensive; every path returns or raises
-    )
+            delay = _backoff_delay(network_failures)
+            errno = _network_error_errno(exc)
+            errno_text = f" errno={errno}" if errno is not None else ""
+            logger.warning(
+                "network error from {}: {} ({}){} after {:.1f}s elapsed "
+                "(attempt {}, network failure {}); retrying in {:.1f}s",
+                url,
+                type(exc).__name__,
+                exc,
+                errno_text,
+                elapsed_s,
+                attempt,
+                network_failures,
+                delay,
+            )
+            time.sleep(delay)
 
 
 def build_events_url(cursor: str | None, page_size: int) -> str:
@@ -412,12 +500,18 @@ def build_events_url(cursor: str | None, page_size: int) -> str:
     return f"{GAMMA_EVENTS_URL}?{query}"
 
 
-def fetch_events_page(cursor: str | None, page_size: int) -> schema.GammaEventsPage:
+def fetch_events_page(
+    cursor: str | None,
+    page_size: int,
+    network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
+) -> schema.GammaEventsPage:
     """Fetch one page of soccer events from the Gamma keyset endpoint.
 
     Args:
         cursor: Resume cursor, or ``None`` for the first page.
         page_size: ``limit`` value for this request.
+        network_retry_budget_s: Wall-clock budget in seconds for network-layer
+            retries of this request; ``0`` retries indefinitely (spec 002 §7).
 
     Returns:
         The decoded page: its events plus the ``next_cursor`` for the next
@@ -429,7 +523,7 @@ def fetch_events_page(cursor: str | None, page_size: int) -> schema.GammaEventsP
     """
     url = build_events_url(cursor, page_size)
     logger.debug("GET {}", url)
-    raw = http_get_bytes(url)
+    raw = http_get_bytes(url, network_retry_budget_s=network_retry_budget_s)
     try:
         return msgspec.json.decode(raw, type=schema.GammaEventsPage, strict=False)
     except (msgspec.ValidationError, ValueError) as exc:
@@ -466,13 +560,19 @@ def build_prices_url(token_id: str, as_of_epoch: int) -> str:
     return f"{DATA_API_PRICES_URL}?{urllib.parse.urlencode(sorted(params.items()))}"
 
 
-def fetch_start_price(token_id: str, as_of_epoch: int) -> schema.PricesHistoryPage:
+def fetch_start_price(
+    token_id: str,
+    as_of_epoch: int,
+    network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
+) -> schema.PricesHistoryPage:
     """Fetch the kickoff price observations for one outcome token via ``as_of``.
 
     Args:
         token_id: CLOB token id to query (the Yes side of a moneyline market).
         as_of_epoch: Kickoff instant in epoch seconds; only observations at or
             before it are returned (§6.2).
+        network_retry_budget_s: Wall-clock budget in seconds for network-layer
+            retries of this request; ``0`` retries indefinitely (spec 002 §7).
 
     Returns:
         The decoded page. ``data`` is empty when no observation exists at or
@@ -485,7 +585,7 @@ def fetch_start_price(token_id: str, as_of_epoch: int) -> schema.PricesHistoryPa
     """
     url = build_prices_url(token_id, as_of_epoch)
     logger.debug("GET {}", url)
-    raw = http_get_bytes(url)
+    raw = http_get_bytes(url, network_retry_budget_s=network_retry_budget_s)
     try:
         return msgspec.json.decode(raw, type=schema.PricesHistoryPage, strict=False)
     except (msgspec.ValidationError, ValueError) as exc:
@@ -1167,7 +1267,10 @@ def pick_start_price(points: list[schema.PricePoint]) -> schema.StartPrice | Non
     )
 
 
-def _fetch_start_prices(game: schema.Game) -> None:
+def _fetch_start_prices(
+    game: schema.Game,
+    network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
+) -> None:
     """Populate ``start_price`` for every mapped line with one ``as_of`` read.
 
     At most three requests per game (§9): one per line that has a Yes token and
@@ -1178,6 +1281,9 @@ def _fetch_start_prices(game: schema.Game) -> None:
 
     Args:
         game: The parsed game skeleton; its lines are mutated in place.
+        network_retry_budget_s: Wall-clock budget in seconds for network-layer
+            retries of each start-price request; ``0`` retries indefinitely
+            (spec 002 §7).
 
     """
     epoch = kickoff_epoch(game.kickoff)
@@ -1186,7 +1292,9 @@ def _fetch_start_prices(game: schema.Game) -> None:
         if line.token_id is None or epoch is None:
             continue  # nothing to query; parse_event already noted the missing part
         try:
-            page = fetch_start_price(line.token_id, epoch)
+            page = fetch_start_price(
+                line.token_id, epoch, network_retry_budget_s=network_retry_budget_s
+            )
         except FetchError as exc:
             code = exc.code if exc.code is not None else ERROR_CODE_FETCH_FAILED
             logger.warning(
@@ -1245,7 +1353,10 @@ def save_game(game: schema.Game, cache_dir: Path) -> None:
 
 
 def process_enumerated_event(
-    event: schema.GammaEvent, cache_dir: Path, dry_run: bool
+    event: schema.GammaEvent,
+    cache_dir: Path,
+    dry_run: bool,
+    network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
 ) -> schema.Game:
     """Parse one enumerated event and either log or fully persist it (T4).
 
@@ -1261,6 +1372,9 @@ def process_enumerated_event(
         cache_dir: Cache directory holding ``state.json`` and ``games/``.
         dry_run: When ``True``, nothing touches disk — the promise from T2's
             reviewer criteria holds once game files exist here (§11).
+        network_retry_budget_s: Wall-clock budget in seconds for network-layer
+            retries of each start-price request; ``0`` retries indefinitely
+            (spec 002 §7).
 
     Returns:
         The parsed :class:`schema.Game`; persisted to disk unless ``dry_run``.
@@ -1269,7 +1383,7 @@ def process_enumerated_event(
     game, kickoff_source = parse_event(event)
     _log_parsed_summary(game, kickoff_source)
     if not dry_run:
-        _fetch_start_prices(game)
+        _fetch_start_prices(game, network_retry_budget_s=network_retry_budget_s)
         game.status = _derive_game_status(game)
         save_game(game, cache_dir)
         logger.info("event {} wrote game file status={}", game.event_id, game.status)
@@ -1281,7 +1395,10 @@ def process_enumerated_event(
 # ---------------------------------------------------------------------------
 
 
-def fetch_event_by_id(event_id: str) -> schema.GammaEvent:
+def fetch_event_by_id(
+    event_id: str,
+    network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
+) -> schema.GammaEvent:
     """Fetch one event's full Gamma metadata directly by id (§8 step 4).
 
     Requests ``GET /events?id=<event_id>``. The endpoint validates ``id`` as a
@@ -1296,6 +1413,8 @@ def fetch_event_by_id(event_id: str) -> schema.GammaEvent:
     Args:
         event_id: Gamma event id to fetch (as stored in ``state.json`` or as
             the stem of a cached game file name).
+        network_retry_budget_s: Wall-clock budget in seconds for network-layer
+            retries of this request; ``0`` retries indefinitely (spec 002 §7).
 
     Returns:
         The decoded :class:`schema.GammaEvent` for ``event_id``.
@@ -1306,7 +1425,7 @@ def fetch_event_by_id(event_id: str) -> schema.GammaEvent:
     """
     url = f"{GAMMA_EVENTS_BY_ID_URL}?id={urllib.parse.quote(str(event_id), safe='')}"
     logger.debug("GET {}", url)
-    raw = http_get_bytes(url)
+    raw = http_get_bytes(url, network_retry_budget_s=network_retry_budget_s)
     try:
         events = msgspec.json.decode(raw, type=list[schema.GammaEvent], strict=False)
     except (msgspec.ValidationError, ValueError) as exc:
@@ -1441,6 +1560,7 @@ def _process_events_in_parallel(
     cache_dir: Path,
     dry_run: bool,
     concurrency: int,
+    network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
 ) -> None:
     """Process one page's events with a bounded thread pool (§10).
 
@@ -1458,6 +1578,9 @@ def _process_events_in_parallel(
         dry_run: Whether disk writes are disabled (spec §11).
         concurrency: Number of in-flight per-event requests; clamped to the
             number of events.
+        network_retry_budget_s: Wall-clock budget in seconds for network-layer
+            retries of each per-event request; ``0`` retries indefinitely
+            (spec 002 §7).
 
     """
     if not events:
@@ -1466,7 +1589,13 @@ def _process_events_in_parallel(
     logger.debug("processing {} event(s) with {} worker(s)", len(events), workers)
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [
-            executor.submit(process_enumerated_event, event, cache_dir, dry_run)
+            executor.submit(
+                process_enumerated_event,
+                event,
+                cache_dir,
+                dry_run,
+                network_retry_budget_s=network_retry_budget_s,
+            )
             for event in events
         ]
         for future in as_completed(futures):
@@ -1474,7 +1603,10 @@ def _process_events_in_parallel(
 
 
 def _reprocess_event_by_id(
-    event_id: str, cache_dir: Path, dry_run: bool
+    event_id: str,
+    cache_dir: Path,
+    dry_run: bool,
+    network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
 ) -> tuple[str, schema.Game | None]:
     """Fetch one cached game's fresh metadata and reprocess it (§8 step 4).
 
@@ -1489,19 +1621,29 @@ def _reprocess_event_by_id(
         event_id: Gamma event id of a cached game to rebuild.
         cache_dir: Cache directory holding ``games/``.
         dry_run: Whether disk writes are disabled (spec §11).
+        network_retry_budget_s: Wall-clock budget in seconds for network-layer
+            retries of this event's requests; ``0`` retries indefinitely
+            (spec 002 §7).
 
     Returns:
         ``(event_id, game)`` where ``game`` is the reprocessed snapshot or
         ``None`` when its metadata could not be re-fetched.
     """
     try:
-        event = fetch_event_by_id(event_id)
+        event = fetch_event_by_id(
+            event_id, network_retry_budget_s=network_retry_budget_s
+        )
     except FetchError as exc:
         logger.warning(
             "refresh: could not re-fetch metadata for event {}: {}", event_id, exc
         )
         return (event_id, None)
-    return (event_id, process_enumerated_event(event, cache_dir, dry_run))
+    return (
+        event_id,
+        process_enumerated_event(
+            event, cache_dir, dry_run, network_retry_budget_s=network_retry_budget_s
+        ),
+    )
 
 
 def run_refresh_pass(
@@ -1509,6 +1651,7 @@ def run_refresh_pass(
     refresh_all_games: bool,
     dry_run: bool,
     concurrency: int = DEFAULT_CONCURRENCY,
+    network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
 ) -> None:
     """Reprocess cached games from fresh metadata fetched by id (§8 steps 4–5).
 
@@ -1528,6 +1671,8 @@ def run_refresh_pass(
             fetched so log output reflects a real refresh run.
         concurrency: Number of in-flight per-event requests; clamped to the
             candidate count.
+        network_retry_budget_s: Wall-clock budget in seconds for network-layer
+            retries of each request; ``0`` retries indefinitely (spec 002 §7).
 
     Raises:
         FetchError: Only for fatal cache-directory I/O while persisting a game;
@@ -1551,7 +1696,13 @@ def run_refresh_pass(
     reprocessed = 0
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = [
-            executor.submit(_reprocess_event_by_id, event_id, cache_dir, dry_run)
+            executor.submit(
+                _reprocess_event_by_id,
+                event_id,
+                cache_dir,
+                dry_run,
+                network_retry_budget_s=network_retry_budget_s,
+            )
             for event_id in candidates
         ]
         for future in as_completed(futures):
@@ -1570,6 +1721,7 @@ def enumerate_events(
     max_events: int | None,
     dry_run: bool,
     concurrency: int = DEFAULT_CONCURRENCY,
+    network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
 ) -> list[schema.GammaEvent]:
     """Enumerate soccer events with resumable keyset pagination.
 
@@ -1599,6 +1751,8 @@ def enumerate_events(
             skipped so the T2 guarantee "no game files written" still holds.
         concurrency: Number of in-flight per-event requests per page
             (:data:`DEFAULT_CONCURRENCY`); clamped to the events on the page.
+        network_retry_budget_s: Wall-clock budget in seconds for network-layer
+            retries of each request; ``0`` retries indefinitely (spec 002 §7).
 
     Returns:
         The events counted toward the run's cap, in enumeration order. An
@@ -1625,7 +1779,9 @@ def enumerate_events(
         logger.debug("dry run: enumeration only; no game files will be written")
 
     while True:
-        page = fetch_events_page(state.next_cursor, page_size)
+        page = fetch_events_page(
+            state.next_cursor, page_size, network_retry_budget_s=network_retry_budget_s
+        )
 
         known_ids = set(state.event_ids)
         new_count = 0
@@ -1659,7 +1815,13 @@ def enumerate_events(
             logger.info(
                 "page: skipping {} already-complete game file(s)", skipped_count
             )
-        _process_events_in_parallel(to_process, cache_dir, dry_run, concurrency)
+        _process_events_in_parallel(
+            to_process,
+            cache_dir,
+            dry_run,
+            concurrency,
+            network_retry_budget_s=network_retry_budget_s,
+        )
         logger.debug(
             "page done: {} event(s), {} new; cursor {}",
             len(page.events),
@@ -1699,6 +1861,25 @@ def _positive_int(value: str) -> int:
     return parsed
 
 
+def _non_negative_int(value: str) -> int:
+    """Parse a command-line argument as a non-negative integer.
+
+    Args:
+        value: The raw argument string.
+
+    Returns:
+        The parsed value, which must be at least 0.
+
+    Raises:
+        argparse.ArgumentTypeError: When the value is not an integer >= 0.
+
+    """
+    parsed = int(value)
+    if parsed < 0:
+        raise argparse.ArgumentTypeError(f"{value} must be >= 0")
+    return parsed
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command-line arguments (spec §11).
 
@@ -1715,7 +1896,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     Returns:
         The parsed namespace with ``cache_dir``, ``max_events``, ``dry_run``,
-        ``concurrency``, ``refresh``, and ``refresh_fails`` attributes.
+        ``concurrency``, ``network_retry_budget``, ``refresh``, and
+        ``refresh_fails`` attributes.
 
     """
     parser = argparse.ArgumentParser(
@@ -1746,6 +1928,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_CONCURRENCY,
         metavar="N",
         help=f"Number of in-flight per-event requests (default: {DEFAULT_CONCURRENCY}).",
+    )
+    parser.add_argument(
+        "--network-retry-budget",
+        type=_non_negative_int,
+        default=DEFAULT_NETWORK_RETRY_BUDGET_S,
+        metavar="SECONDS",
+        help="Wall-clock budget in seconds for retrying network-layer failures "
+        f"per request; 0 retries indefinitely (default: {DEFAULT_NETWORK_RETRY_BUDGET_S}).",
     )
     parser.add_argument(
         "--refresh",
@@ -1779,9 +1969,10 @@ def main() -> int:
     Returns:
         ``0`` on success, ``1`` on a fatal fetch or state error. Only fatal
         errors (unwritable cache directory, corrupt state file) exit non-zero;
-        transient network failures are retried inside the request helpers and
+        transient network failures are retried inside the request helpers
+        until the per-request ``--network-retry-budget`` is spent, and
         per-event metadata misses during a refresh pass are logged instead
-        (§10).
+        (§10; spec 002 §7).
 
     """
     args = parse_args()
@@ -1798,10 +1989,15 @@ def main() -> int:
                 refresh_all_games=args.refresh,
                 dry_run=args.dry_run,
                 concurrency=args.concurrency,
+                network_retry_budget_s=args.network_retry_budget,
             )
         else:
             enumerate_events(
-                cache_dir, args.max_events, args.dry_run, concurrency=args.concurrency
+                cache_dir,
+                args.max_events,
+                args.dry_run,
+                concurrency=args.concurrency,
+                network_retry_budget_s=args.network_retry_budget,
             )
         if not args.dry_run:
             _log_game_file_summary(cache_dir)  # T8: report the run's totals
