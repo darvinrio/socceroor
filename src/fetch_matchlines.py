@@ -1,20 +1,25 @@
 """One-off, resumable fetch of Polymarket soccer moneyline snapshots (spec 001).
 
-This module implements spec 001 tasks **T2–T3**:
+This module implements spec 001 tasks **T2–T4**:
 
 * T2 — Gamma ``/events/keyset`` enumeration with a resumable, atomically
   persisted cursor in ``data/cache/polymarket/state.json``.
 * T3 — event parsing: home/away teams from ``"A vs. B"`` titles (with suffix
   stripping), kickoff derivation via the ``gameStartTime`` → ``startTime`` →
   ``eventDate`` chain, and moneyline market mapping onto the home/away/draw
-  lines (§6.3, §8 step 3). Parsing is side-effect free; every enumerated
-  event is parsed and logged, but no game files are written yet.
+  lines (§6.3, §8 step 3).
+* T4 — Data API v2 ``as_of`` kickoff price reads (§6.2) for every mapped
+  moneyline line, plus the first atomically written per-game JSON snapshots
+  under ``data/cache/polymarket/games/`` (§7.3, §8 step 3). Each enumerated
+  event is processed as its Gamma page arrives, before the next page is
+  requested (§8 step 2.3); outside ``--dry-run`` the game file is written,
+  while start prices and resolution may still be pending (T5 derives status).
 
 Later tasks of spec 001 extend this file:
 
-* T4 — Data API ``as_of`` price fetches and per-game JSON files.
 * T5 — resolution derivation and game status.
-* T6 — full retry/backoff policy with ``Retry-After`` support.
+* T6 — full retry/backoff policy with ``Retry-After`` support and per-line
+  machine-readable error codes.
 * T7 — ``--concurrency``, ``--refresh``, ``--refresh-fails`` flags.
 
 Invocation (from the repository root):
@@ -74,6 +79,12 @@ DEFAULT_CACHE_DIR = Path("data/cache/polymarket")
 
 STATE_FILENAME = "state.json"
 """Name of the resumable-enumeration state file inside the cache directory."""
+
+DATA_API_PRICES_URL = "https://data-api.polymarket.com/v2/prices-history"
+"""Base URL of the Data API v2 ``prices-history`` endpoint (§5, §6.2)."""
+
+GAMES_DIR_NAME = "games"
+"""Directory under the cache dir holding one JSON snapshot per game event."""
 
 HTTP_TIMEOUT_S = 30.0
 """Per-request timeout in seconds."""
@@ -229,6 +240,59 @@ def fetch_events_page(cursor: str | None, page_size: int) -> schema.GammaEventsP
         return msgspec.json.decode(raw, type=schema.GammaEventsPage, strict=False)
     except (msgspec.ValidationError, ValueError) as exc:
         raise FetchError(f"malformed Gamma events payload from {url}: {exc}") from exc
+
+
+# ---------------------------------------------------------------------------
+# Data API v2 as_of price reads (spec §6.2; T4)
+# ---------------------------------------------------------------------------
+
+
+def build_prices_url(token_id: str, as_of_epoch: int) -> str:
+    """Build the Data API v2 ``prices-history`` URL for a single ``as_of`` read.
+
+    Only ``token_id`` and ``as_of`` are sent — never ``bucket_seconds``,
+    ``start``, ``end``, ``interval``, or ``cursor`` (§6.2): combining any of
+    those with ``as_of`` returns HTTP 400 ``invalid_request``. Query keys are
+    sorted so the rendered URL is byte-identical across runs, which keeps
+    resumable behavior deterministic (§9).
+
+    Args:
+        token_id: CLOB token id to query (the Yes side of a moneyline market).
+        as_of_epoch: Kickoff instant in epoch seconds; the API returns the
+            latest observation at or before this instant.
+
+    Returns:
+        The fully rendered request URL.
+
+    """
+    params = {"token_id": token_id, "as_of": str(as_of_epoch)}
+    return f"{DATA_API_PRICES_URL}?{urllib.parse.urlencode(sorted(params.items()))}"
+
+
+def fetch_start_price(token_id: str, as_of_epoch: int) -> schema.PricesHistoryPage:
+    """Fetch the kickoff price observations for one outcome token via ``as_of``.
+
+    Args:
+        token_id: CLOB token id to query (the Yes side of a moneyline market).
+        as_of_epoch: Kickoff instant in epoch seconds; only observations at or
+            before it are returned (§6.2).
+
+    Returns:
+        The decoded page. ``data`` is empty when no observation exists at or
+        before the requested instant, which is valid — callers treat it as a
+        missing start price plus a note rather than an error (§6.2).
+
+    Raises:
+        FetchError: On network failure or malformed response payloads.
+
+    """
+    url = build_prices_url(token_id, as_of_epoch)
+    logger.debug("GET {}", url)
+    raw = http_get_bytes(url)
+    try:
+        return msgspec.json.decode(raw, type=schema.PricesHistoryPage, strict=False)
+    except (msgspec.ValidationError, ValueError) as exc:
+        raise FetchError(f"malformed prices-history payload from {url}: {exc}") from exc
 
 
 def load_state(cache_dir: Path) -> schema.State:
@@ -590,8 +654,10 @@ def parse_event(
     3), and a ``notes`` entry for every anomaly: unparseable titles, missing or
     unmatched lines (flagged, never guessed — §13), date-only kickoffs, and no
     kickoff at all. Score, end flag, and finished timestamp are copied through
-    from the event; start prices and resolution arrive in T4/T5, so ``fetched_at``
-    stays unset and ``status`` remains its default ``"incomplete"``.
+    from the event; start prices are fetched and files written by T4's caller
+    (:func:`process_enumerated_event`), while resolution arrives in T5, so
+    ``fetched_at`` stays unset here and ``status`` remains its default
+    ``"incomplete"``.
 
     Args:
         event: A decoded Gamma event for one soccer match.
@@ -657,19 +723,23 @@ def parse_event(
     return (game, source)
 
 
-def _log_event(event: schema.GammaEvent) -> None:
-    """Log one enumerated event together with its parsed summary (T3).
+def _log_parsed_summary(
+    game: schema.Game, kickoff_source: KickoffSource | None
+) -> None:
+    """Log the parsed summary of one enumerated event (T3).
 
     The summary line carries the event id, title, parsed home/away teams, the
     kickoff timestamp and its source, and the market/token ids mapped onto each
-    line; every anomaly note follows on its own line. Parsing is side-effect
-    free, so this runs in every mode without touching game files (§11).
+    line; every anomaly note follows on its own line. Runs in every mode
+    without touching disk; game files are written separately by
+    :func:`process_enumerated_event`.
 
     Args:
-        event: The event to log.
+        game: The parsed game skeleton produced by :func:`parse_event`.
+        kickoff_source: Which metadata source derived the kickoff (§6.3), used
+            for logging only — it is not part of the persisted contract.
 
     """
-    game, kickoff_source = parse_event(event)
     logger.info(
         "parsed event {} | title={} | home={} | away={} | kickoff={} (source={}) | lines {}",
         game.event_id,
@@ -687,6 +757,154 @@ def _log_event(event: schema.GammaEvent) -> None:
         logger.info("event {} — note: {}", game.event_id, note)
 
 
+# ---------------------------------------------------------------------------
+# Kickoff price fetches and game persistence (spec §6.2, §7.3; T4)
+# ---------------------------------------------------------------------------
+
+
+def kickoff_epoch(kickoff_iso: str | None) -> int | None:
+    """Convert an ISO 8601 kickoff string to epoch seconds (§6.3).
+
+    Args:
+        kickoff_iso: Kickoff as stored in the game contract, or ``None``/blank
+            when no kickoff could be derived from event metadata.
+
+    Returns:
+        The instant in epoch seconds, or ``None`` when absent/unparseable.
+
+    """
+    parsed = _parse_tz_aware(kickoff_iso)
+    return None if parsed is None else int(parsed.timestamp())
+
+
+def pick_start_price(points: list[schema.PricePoint]) -> schema.StartPrice | None:
+    """Reduce a ``prices-history`` page to the single kickoff price (§6.2).
+
+    The API answers "latest observation at or before this instant", so the
+    newest point returned is the price at game start. Empty input means no
+    observation existed, which is valid: the caller stores a null start price
+    plus a note rather than treating it as an error (§6.2).
+
+    Args:
+        points: Price points from the Data API response (possibly empty).
+
+    Returns:
+        The newest point — carrying its own ``resolution_seconds`` grain, which
+        is persisted per point (§6.2) — or ``None`` when no points were
+        returned.
+
+    """
+    if not points:
+        return None
+    latest = max(points, key=lambda point: point.timestamp)
+    return schema.StartPrice(
+        price=latest.price,
+        timestamp=latest.timestamp,
+        resolution_seconds=latest.resolution_seconds,
+    )
+
+
+def _fetch_start_prices(game: schema.Game) -> None:
+    """Populate ``start_price`` for every mapped line with one ``as_of`` read.
+
+    At most three requests per game (§9): one per line that has a Yes token and
+    a derivable kickoff. A request failure never aborts the run — the line keeps
+    a null start price plus an explanatory note; machine-readable ``error``
+    codes arrive with the full retry policy in T6.
+
+    Args:
+        game: The parsed game skeleton; its lines are mutated in place.
+
+    """
+    epoch = kickoff_epoch(game.kickoff)
+    for key in LINE_KEYS:
+        line = game.lines[key]
+        if line.token_id is None or epoch is None:
+            continue  # nothing to query; parse_event already noted the missing part
+        try:
+            page = fetch_start_price(line.token_id, epoch)
+        except FetchError as exc:
+            logger.warning(
+                "event {}: {} start-price request failed: {}", game.event_id, key, exc
+            )
+            game.notes.append(f"{key}: start-price request failed: {exc}")
+            continue
+        line.start_price = pick_start_price(page.data)
+        if line.start_price is None:
+            game.notes.append(
+                f"{key}: no price data returned at kickoff (empty as_of response)"
+            )
+            logger.warning("event {}: {} had no prices at kickoff", game.event_id, key)
+        else:
+            logger.debug(
+                "event {}: {} start price={} ts={} bucket={}s",
+                game.event_id,
+                key,
+                line.start_price.price,
+                line.start_price.timestamp,
+                line.start_price.resolution_seconds,
+            )
+
+
+def save_game(game: schema.Game, cache_dir: Path) -> None:
+    """Persist one game snapshot atomically (§7.3, §9).
+
+    Writes ``games/<event_id>.json`` via a temporary file and ``os.replace``,
+    so an interruption never leaves a truncated game file behind. The write is
+    stamped with ``fetched_at`` on every call.
+
+    Args:
+        game: The game object to persist; ``fetched_at`` is set in place.
+        cache_dir: Cache directory holding the ``games/`` subdirectory (created
+            if missing).
+
+    Raises:
+        FetchError: When the games directory or file cannot be written.
+
+    """
+    games_dir = cache_dir / GAMES_DIR_NAME
+    try:
+        games_dir.mkdir(parents=True, exist_ok=True)
+        game.fetched_at = utc_now_iso()
+        path = games_dir / f"{game.event_id}.json"
+        tmp_path = games_dir / f"{game.event_id}.json.tmp"
+        tmp_path.write_bytes(msgspec.json.encode(game))
+        os.replace(tmp_path, path)
+    except OSError as exc:
+        raise FetchError(f"could not write game file in {games_dir}: {exc}") from exc
+
+
+def process_enumerated_event(
+    event: schema.GammaEvent, cache_dir: Path, dry_run: bool
+) -> schema.Game:
+    """Parse one enumerated event and either log or fully persist it (T4).
+
+    Parsing happens once per event (§8 step 2.3): the T3 summary is logged in
+    every mode, then — outside ``--dry-run`` only — kickoff start prices are
+    fetched via Data API ``as_of`` reads (§6.2) and the game snapshot is written
+    atomically. Resolution stays ``"pending"`` here because deriving it from
+    outcome prices is T5; ``status`` therefore remains ``"incomplete"`` until
+    then, which also keeps reruns idempotent (§9).
+
+    Args:
+        event: A decoded Gamma event for one soccer match.
+        cache_dir: Cache directory holding ``state.json`` and ``games/``.
+        dry_run: When ``True``, nothing touches disk — the promise from T2's
+            reviewer criteria holds once game files exist here (§11).
+
+    Returns:
+        The parsed :class:`schema.Game`; persisted to disk unless ``dry_run``.
+
+    """
+    game, kickoff_source = parse_event(event)
+    _log_parsed_summary(game, kickoff_source)
+    if not dry_run:
+        _fetch_start_prices(game)
+        save_game(game, cache_dir)
+        logger.info("event {} wrote game file status={}", game.event_id, game.status)
+    return game
+
+
 def enumerate_events(
     cache_dir: Path,
     max_events: int | None,
@@ -697,9 +915,9 @@ def enumerate_events(
     Follows spec §8 steps 1–2: resume from the persisted cursor when present,
     fetch pages until enumeration is complete or ``max_events`` is reached,
     append every discovered event id to the state, and persist the new cursor
-    atomically after each page (§7.2). Each event is parsed (T3) and logged;
-    game files arrive in T4, so no game data is written here regardless of the
-    ``dry_run`` flag.
+    atomically after each page (§7.2). Each event on a page is then processed —
+    parsed and logged (T3) and, outside dry runs, start prices fetched and its
+    game file written (T4) — before the next page is requested (§8 step 2.3).
 
     When ``--max-events N`` is set, pages are requested at that size (capped
     at 50) so the stored cursor points exactly past the last counted event —
@@ -711,9 +929,9 @@ def enumerate_events(
         cache_dir: Cache directory containing ``state.json``.
         max_events: Cap on events enumerated in this run, or ``None`` for no
             cap.
-        dry_run: Whether game processing is disabled (spec §11). Enumerated
-            events are only parsed and logged; the flag guards that promise
-            once T4 adds game files.
+        dry_run: Whether disk writes are disabled (spec §11). Enumerated events
+            are only parsed and logged; start-price reads and game files are
+            skipped so the T2 guarantee "no game files written" still holds.
 
     Returns:
         The events counted toward the run's cap, in enumeration order. An
@@ -764,7 +982,7 @@ def enumerate_events(
         )
         discovered.extend(page.events[:take])
         for event in page.events[:take]:
-            _log_event(event)
+            process_enumerated_event(event, cache_dir, dry_run)
         logger.debug(
             "page done: {} event(s), {} new; cursor {}",
             len(page.events),
