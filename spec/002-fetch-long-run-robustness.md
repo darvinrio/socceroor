@@ -83,8 +83,8 @@ each task the human reviews and commits, and the commit hash replaces
     `GammaEvent` for the length of the run; its result is a count (or id list)
     and `main` does not depend on the removed payloads.
 
-- [ ] **T5. Full-run verification**
-  - Commit: `pending`
+- [x] **T5. Full-run verification**
+  - Commit: `7efea1e` (verification only; no code changes)
   - Human verifiable state: a full run completes or resumes cleanly, the T8
     summary is logged, and `data/cache/polymarket/state.json` plus the game
     files are unchanged in shape.
