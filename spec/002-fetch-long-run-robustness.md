@@ -73,8 +73,8 @@ each task the human reviews and commits, and the commit hash replaces
     per thread and never shared across threads; the rate limiter still binds
     after throughput increases.
 
-- [ ] **T4. Long-run memory hygiene**
-  - Commit: `pending`
+- [x] **T4. Long-run memory hygiene**
+  - Commit: `7efea1e`
   - Human verifiable state: a 1,000-event run holds roughly constant resident
     memory (compare `/usr/bin/time -l` before and after; no growth proportional
     to events processed), and enumeration still reports how many events it
