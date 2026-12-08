@@ -30,8 +30,8 @@ Execute in order. Do not start a task without explicit human permission. After
 each task the human reviews and commits, and the commit hash replaces
 `pending`.
 
-- [ ] **T1. Schema module (`src/schema.py`)**
-  - Commit: `pending`
+- [x] **T1. Schema module (`src/schema.py`)**
+  - Commit: `4abd1d5`
   - Human verifiable state: `uv run python -c "from src.schema import State, Game, Line, StartPrice"` exits 0, and `uv run ty check` reports zero errors.
   - Reviewer criterion: structs cover every field of the output contract in §7; all fields fully annotated; no `Any`, no `type: ignore`.
 
