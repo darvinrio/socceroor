@@ -1,0 +1,39 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "openrouter": {
+      "package": "@opencode/ai/providers/openrouter",
+      "env":["OPENROUTER_API_KEY"],
+      "settings": {
+        "apiKey": "{env:OPENROUTER_API_KEY}"
+      }
+    },
+    "unsloth": {
+      "name": "Unsloth (local)",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "env": ["UNSLOTH_API_KEY"],
+      "settings": {
+        "baseURL": "http://127.0.0.1:8888/v1"
+      },
+      "models": {
+        "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ1_S":{
+          "name": "Qwen 4 35A3B (unsloth)",
+          "modelID": "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ1_S",
+          "capabilities": {
+            "tools": true,
+            "input": ["text", "image"],
+            "output": ["text"]
+          },
+        }
+      }
+    }
+  },
+  "agents": {
+      "general": {
+        "model": "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ1_S"
+      },
+      "explore": {
+        "model": "unsloth/Qwen4-35B-A3B-GGUF:UD-IQ1_S"
+      }
+    }
+}
