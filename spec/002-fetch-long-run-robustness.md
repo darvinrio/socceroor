@@ -52,8 +52,8 @@ each task the human reviews and commits, and the commit hash replaces
     retried like `URLError`/`OSError`; backoff is capped; the retry log names
     the exception class and elapsed seconds.
 
-- [ ] **T2. Per-endpoint rate limiter**
-  - Commit: `pending`
+- [x] **T2. Per-endpoint rate limiter**
+  - Commit: `7253827`
   - Human verifiable state: a run with `--concurrency 32 --max-events 200`
     shows requests waiting on the limiter in debug logs, and timestamped
     request starts never exceed 400 Gamma requests or 160 prices-history
