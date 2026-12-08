@@ -40,8 +40,8 @@ Execute in order. Do not start a task without explicit human permission. After
 each task the human reviews and commits, and the commit hash replaces
 `pending`.
 
-- [ ] **T1. Retry policy correctness and time budget**
-  - Commit: `pending`
+- [x] **T1. Retry policy correctness and time budget**
+  - Commit: `1064674`
   - Human verifiable state: with `--network-retry-budget 120`, disconnecting
     the network for ~30 seconds during a run logs retries with growing delays
     and the run continues after reconnecting instead of exiting. A mixed
