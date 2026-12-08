@@ -60,8 +60,8 @@ each task the human reviews and commits, and the commit hash replaces
   - Human verifiable state: a run that hits throttling logs retries and still completes; a failed line carries a machine-readable `error` while other games continue.
   - Reviewer criterion: `Retry-After` is honored; at most five attempts; `400`/`404` are recorded per line and do not abort; all logging goes through loguru.
 
-- [ ] **T7. Refresh flags and concurrency**
-  - Commit: `pending`
+- [x] **T7. Refresh flags and concurrency**
+  - Commit: `b081f2a`
   - Human verifiable state: a default run skips an already complete game; `--refresh-fails` re-fetches event metadata by id for an incomplete game; `--refresh` reprocesses everything; `--concurrency` changes the number of in-flight requests.
   - Reviewer criterion: `--refresh-fails` re-fetches metadata instead of reusing cached token ids; flag precedence is documented and deterministic.
 
