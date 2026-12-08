@@ -50,6 +50,13 @@ This module implements spec 001 tasks **T2–T8**:
   across threads, and the per-endpoint rate limiter (T2) still paces every
   attempt, reused or not.
 
+* Spec 002 T4 — long-run memory hygiene (§10): enumeration processes each
+  Gamma page as it arrives and counts its events instead of retaining every
+  decoded :class:`schema.GammaEvent` for the length of the run;
+  :func:`enumerate_events` returns the count walked (and ``main`` does not
+  depend on the decoded payloads), so resident memory stays flat over a
+  full backfill rather than growing with the number of events processed.
+
 * T7 — refresh flags and concurrency (§8 steps 4–5, §11): ``--refresh`` /
   ``--refresh-fails`` reprocess cached games by re-fetching each event's full
   Gamma metadata **by id** (markets can be added after the first pass); a
@@ -2270,7 +2277,7 @@ def enumerate_events(
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
     rate_limiters: _EndpointRateLimiters | None = None,
     connection_cache: _ThreadedConnectionCache | None = None,
-) -> list[schema.GammaEvent]:
+) -> int:
     """Enumerate soccer events with resumable keyset pagination.
 
     Follows spec §8 steps 1–2: resume from the persisted cursor when present,
@@ -2310,8 +2317,11 @@ def enumerate_events(
             worker thread their own reusable connections.
 
     Returns:
-        The events counted toward the run's cap, in enumeration order. An
-        empty list is returned when enumeration was already complete.
+        The number of events counted toward the run's cap in this run.
+        ``0`` is returned when enumeration was already complete. Decoded
+        events are processed page by page and not retained (spec 002 §10);
+        only the count — plus the event ids persisted in state — survives
+        the walk, so memory does not grow with the number of events walked.
 
     Raises:
         FetchError: On network or state-file failure.
@@ -2324,11 +2334,11 @@ def enumerate_events(
             "enumeration already complete; {} event id(s) stored in state",
             len(state.event_ids),
         )
-        return []
+        return 0
 
     page_size = PAGE_SIZE if max_events is None else min(PAGE_SIZE, max_events)
     remaining_cap = max_events  # ``None`` means no cap
-    discovered: list[schema.GammaEvent] = []
+    walked_count = 0
 
     if dry_run:
         logger.debug("dry run: enumeration only; no game files will be written")
@@ -2363,7 +2373,7 @@ def enumerate_events(
             else min(len(page.events), remaining_cap)
         )
         page_events = page.events[:take]
-        discovered.extend(page_events)
+        walked_count += take
         to_process = [
             event
             for event in page_events
@@ -2397,10 +2407,10 @@ def enumerate_events(
 
     logger.info(
         "enumeration finished this run: {} event(s); state holds {} id(s) total",
-        len(discovered),
+        walked_count,
         len(state.event_ids),
     )
-    return discovered
+    return walked_count
 
 
 def _positive_int(value: str) -> int:
