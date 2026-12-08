@@ -31,6 +31,15 @@ This module implements spec 001 tasks **T2–T8**:
   records its own error while the run continues with the others (§7.3
   ``error``, §10).
 
+* Spec 002 T2 — per-endpoint rate limiting (§8): one thread-safe
+  minimum-interval limiter per endpoint (:class:`_RateLimiter`, bundled by
+  :class:`_EndpointRateLimiters`) is shared by every worker for a run; every
+  network attempt — including retries and refresh-by-id fetches — waits on
+  the limiter for its endpoint (Gamma ``/events`` 500 req/10 s, Data API
+  ``/v2/prices-history`` 200 req/10 s, from
+  ``docs/polymarket/rate_limits.md``) scaled by ``--rate-limit-factor``
+  before opening a connection.
+
 * T7 — refresh flags and concurrency (§8 steps 4–5, §11): ``--refresh`` /
   ``--refresh-fails`` reprocess cached games by re-fetching each event's full
   Gamma metadata **by id** (markets can be added after the first pass); a
@@ -59,6 +68,7 @@ import http.client
 import os
 import random
 import re
+import threading
 import time
 import unicodedata
 import urllib.error
@@ -164,6 +174,29 @@ against the jittered delay."""
 RETRY_AFTER_MAX_S = 30.0
 """Safety ceiling applied to a server-provided ``Retry-After`` wait, so a
 pathological value cannot stall the run (§10: honor ``Retry-After``)."""
+
+GAMMA_EVENTS_RATE_LIMIT_PER_10S = 500
+"""Documented Gamma ``/events`` limit in requests per 10 s (spec 002 §5, §8).
+
+Source: ``docs/polymarket/rate_limits.md`` (Gamma API ``/events`` row). The
+limit is IP-based and enforced by Cloudflare throttling (queuing), so this
+script's own traffic is paced below it by :class:`_EndpointRateLimiters`
+rather than relying on ``--concurrency`` alone."""
+
+DATA_API_PRICES_HISTORY_RATE_LIMIT_PER_10S = 200
+"""Documented Data API ``/v2/prices-history`` limit in requests per 10 s
+(spec 002 §5, §8). Source: ``docs/polymarket/rate_limits.md`` (Data API v2
+``/v2/prices-history`` row); see :data:`GAMMA_EVENTS_RATE_LIMIT_PER_10S`."""
+
+RATE_LIMIT_WINDOW_S = 10.0
+"""Window, in seconds, over which the documented per-endpoint limits in
+:class:`_EndpointRateLimiters` apply (spec 002 §5: limits are per 10 s)."""
+
+DEFAULT_RATE_LIMIT_FACTOR = 0.8
+"""Default safety factor scaling the documented rate limits (spec 002 §5,
+§8, §11; ``--rate-limit-factor``): the effective limits are 400 Gamma
+``/events`` and 160 Data API ``/v2/prices-history`` requests per 10 s, inside
+the documented 500 and 200. ``1.0`` is the documented limit."""
 
 ERROR_CODE_NETWORK = "network_error"
 """Line error code for a request that failed at the network layer (§7.3)."""
@@ -359,8 +392,147 @@ def _http_error_code(status: int, exhausted: bool) -> str:
     return f"http_{status}{'_exhausted' if exhausted else ''}"
 
 
+class _RateLimiter:
+    """Thread-safe minimum-interval limiter for one endpoint (spec 002 §8).
+
+    The next allowed request-start slot is tracked under a lock, and the
+    sleep until that slot is held under the lock with the following slot
+    anchored to the actual wake time, so sleep jitter cannot compress the
+    spacing between consecutive starts below ``interval_s``. A minimum
+    interval is stricter than the documented sliding window, so pacing by
+    interval is compliant by construction; no burst allowance is
+    implemented (§8).
+
+    Attributes:
+        interval_s: Minimum seconds between consecutive request starts.
+    """
+
+    def __init__(self, name: str, interval_s: float) -> None:
+        """Create a limiter for one endpoint.
+
+        Args:
+            name: Endpoint label used in wait log lines, e.g.
+                ``"gamma-api.polymarket.com/events"``.
+            interval_s: Minimum interval between request starts, in seconds:
+                ``RATE_LIMIT_WINDOW_S / (limit_per_10s * factor)`` (§8).
+
+        Raises:
+            ValueError: When ``interval_s`` is not positive.
+
+        """
+        if interval_s <= 0:
+            raise ValueError(
+                f"rate limiter interval must be positive, got {interval_s}"
+            )
+        self._name = name
+        self._interval_s = interval_s
+        self._lock = threading.Lock()
+        self._next_available_s = 0.0
+
+    @property
+    def interval_s(self) -> float:
+        """Return the minimum interval between request starts, in seconds."""
+        return self._interval_s
+
+    def wait(self) -> None:
+        """Block until this limiter's next slot, reserving it for this caller.
+
+        Under the lock, the caller sleeps until ``max(now, next slot)`` and
+        the following slot is anchored to the actual wake time
+        (``wake + interval``), so a late wake-up delays the next slot instead
+        of compressing the spacing. A wait longer than zero is logged at
+        debug level with the endpoint name and the wait duration (§8).
+        """
+        with self._lock:
+            now = time.monotonic()
+            scheduled_s = max(now, self._next_available_s)
+            wait_s = scheduled_s - now
+            if wait_s > 0:
+                logger.debug(
+                    "rate limiter {}: waiting {:.3f}s (min interval {:.3f}s)",
+                    self._name,
+                    wait_s,
+                    self._interval_s,
+                )
+                time.sleep(wait_s)
+            self._next_available_s = time.monotonic() + self._interval_s
+
+
+class _EndpointRateLimiters:
+    """One shared :class:`_RateLimiter` per endpoint used by this script (§8).
+
+    Endpoint mapping, by host and path: ``gamma-api.polymarket.com/events*``
+    (both the keyset enumeration path and refresh-by-id requests) uses the
+    Gamma limiter (:data:`GAMMA_EVENTS_RATE_LIMIT_PER_10S` req/10 s), and
+    ``data-api.polymarket.com/v2/prices-history`` uses the Data API limiter
+    (:data:`DATA_API_PRICES_HISTORY_RATE_LIMIT_PER_10S` req/10 s); both
+    limits come from ``docs/polymarket/rate_limits.md`` and are scaled by
+    ``rate_limit_factor``. URLs matching neither endpoint are not paced.
+    One instance is created per run in :func:`main` and shared by every
+    worker thread, so the limit binds across the whole process regardless
+    of ``--concurrency``.
+
+    Attributes:
+        gamma: Limiter for Gamma ``/events`` requests.
+        data: Limiter for Data API ``/v2/prices-history`` requests.
+        rate_limit_factor: Safety factor applied to the documented limits.
+    """
+
+    def __init__(self, rate_limit_factor: float = DEFAULT_RATE_LIMIT_FACTOR) -> None:
+        """Create the per-endpoint limiters scaled by ``rate_limit_factor``.
+
+        Args:
+            rate_limit_factor: Fraction of the documented limits to use,
+                in ``(0, 1]`` (default :data:`DEFAULT_RATE_LIMIT_FACTOR`);
+                ``1.0`` is the documented limit (§8, §11).
+
+        Raises:
+            ValueError: When ``rate_limit_factor`` is outside ``(0, 1]``.
+
+        """
+        if not 0 < rate_limit_factor <= 1:
+            raise ValueError(
+                f"rate limit factor must be in (0, 1], got {rate_limit_factor}"
+            )
+        self.rate_limit_factor = rate_limit_factor
+        self.gamma = _RateLimiter(
+            "gamma-api.polymarket.com/events",
+            RATE_LIMIT_WINDOW_S / (GAMMA_EVENTS_RATE_LIMIT_PER_10S * rate_limit_factor),
+        )
+        self.data = _RateLimiter(
+            "data-api.polymarket.com/v2/prices-history",
+            RATE_LIMIT_WINDOW_S
+            / (DATA_API_PRICES_HISTORY_RATE_LIMIT_PER_10S * rate_limit_factor),
+        )
+
+    def wait_for_url(self, url: str) -> None:
+        """Wait on the limiter for ``url``'s endpoint (§8).
+
+        Routes by parsed host and path: Gamma ``/events*`` paths (keyset
+        pages and refresh-by-id requests alike) wait on the Gamma limiter,
+        the Data API ``/v2/prices-history`` path waits on the Data limiter,
+        and any other URL returns immediately.
+
+        Args:
+            url: Absolute URL whose request is about to start.
+
+        """
+        parsed = urllib.parse.urlparse(url)
+        host = parsed.hostname or ""
+        if host == "gamma-api.polymarket.com" and parsed.path.startswith("/events"):
+            self.gamma.wait()
+        elif host == "data-api.polymarket.com" and parsed.path == "/v2/prices-history":
+            self.data.wait()
+
+
+_DEFAULT_RATE_LIMITERS = _EndpointRateLimiters()
+"""Process-wide default limiters used when a caller passes no ``rate_limiters``."""
+
+
 def http_get_bytes(
-    url: str, network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S
+    url: str,
+    network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
+    rate_limiters: _EndpointRateLimiters | None = None,
 ) -> bytes:
     """Perform a GET request and return the raw response body (§10; spec 002 T1).
 
@@ -381,10 +553,16 @@ def http_get_bytes(
     and games (§10); a failed page fetch exits the walk only after its budget
     is spent, and the failure message states the cache is resumable.
 
+    Every attempt — the first and every retry — first waits on the rate
+    limiter for ``url``'s endpoint (§8), so retries count against the same
+    per-endpoint budget as first attempts.
+
     Args:
         url: Absolute HTTPS URL to request.
         network_retry_budget_s: Wall-clock budget in seconds for network-layer
             retries of this one request; ``0`` retries indefinitely.
+        rate_limiters: Shared per-endpoint limiters for this run; ``None``
+            uses the process-wide :data:`_DEFAULT_RATE_LIMITERS`.
 
     Raises:
         FetchError: After the relevant budget is exhausted or on a
@@ -400,8 +578,12 @@ def http_get_bytes(
     throttle_failures = 0
     network_failures = 0
     attempt = 0
+    effective_rate_limiters = (
+        _DEFAULT_RATE_LIMITERS if rate_limiters is None else rate_limiters
+    )
     while True:
         attempt += 1
+        effective_rate_limiters.wait_for_url(url)
         request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
         try:
             with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
@@ -504,6 +686,7 @@ def fetch_events_page(
     cursor: str | None,
     page_size: int,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
+    rate_limiters: _EndpointRateLimiters | None = None,
 ) -> schema.GammaEventsPage:
     """Fetch one page of soccer events from the Gamma keyset endpoint.
 
@@ -512,6 +695,8 @@ def fetch_events_page(
         page_size: ``limit`` value for this request.
         network_retry_budget_s: Wall-clock budget in seconds for network-layer
             retries of this request; ``0`` retries indefinitely (spec 002 §7).
+        rate_limiters: Shared per-endpoint limiters for this run; ``None``
+            uses the process-wide defaults (spec 002 §8).
 
     Returns:
         The decoded page: its events plus the ``next_cursor`` for the next
@@ -523,7 +708,9 @@ def fetch_events_page(
     """
     url = build_events_url(cursor, page_size)
     logger.debug("GET {}", url)
-    raw = http_get_bytes(url, network_retry_budget_s=network_retry_budget_s)
+    raw = http_get_bytes(
+        url, network_retry_budget_s=network_retry_budget_s, rate_limiters=rate_limiters
+    )
     try:
         return msgspec.json.decode(raw, type=schema.GammaEventsPage, strict=False)
     except (msgspec.ValidationError, ValueError) as exc:
@@ -564,6 +751,7 @@ def fetch_start_price(
     token_id: str,
     as_of_epoch: int,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
+    rate_limiters: _EndpointRateLimiters | None = None,
 ) -> schema.PricesHistoryPage:
     """Fetch the kickoff price observations for one outcome token via ``as_of``.
 
@@ -573,6 +761,8 @@ def fetch_start_price(
             before it are returned (§6.2).
         network_retry_budget_s: Wall-clock budget in seconds for network-layer
             retries of this request; ``0`` retries indefinitely (spec 002 §7).
+        rate_limiters: Shared per-endpoint limiters for this run; ``None``
+            uses the process-wide defaults (spec 002 §8).
 
     Returns:
         The decoded page. ``data`` is empty when no observation exists at or
@@ -585,7 +775,9 @@ def fetch_start_price(
     """
     url = build_prices_url(token_id, as_of_epoch)
     logger.debug("GET {}", url)
-    raw = http_get_bytes(url, network_retry_budget_s=network_retry_budget_s)
+    raw = http_get_bytes(
+        url, network_retry_budget_s=network_retry_budget_s, rate_limiters=rate_limiters
+    )
     try:
         return msgspec.json.decode(raw, type=schema.PricesHistoryPage, strict=False)
     except (msgspec.ValidationError, ValueError) as exc:
@@ -1270,6 +1462,7 @@ def pick_start_price(points: list[schema.PricePoint]) -> schema.StartPrice | Non
 def _fetch_start_prices(
     game: schema.Game,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
+    rate_limiters: _EndpointRateLimiters | None = None,
 ) -> None:
     """Populate ``start_price`` for every mapped line with one ``as_of`` read.
 
@@ -1284,6 +1477,8 @@ def _fetch_start_prices(
         network_retry_budget_s: Wall-clock budget in seconds for network-layer
             retries of each start-price request; ``0`` retries indefinitely
             (spec 002 §7).
+        rate_limiters: Shared per-endpoint limiters for this run; ``None``
+            uses the process-wide defaults (spec 002 §8).
 
     """
     epoch = kickoff_epoch(game.kickoff)
@@ -1293,7 +1488,10 @@ def _fetch_start_prices(
             continue  # nothing to query; parse_event already noted the missing part
         try:
             page = fetch_start_price(
-                line.token_id, epoch, network_retry_budget_s=network_retry_budget_s
+                line.token_id,
+                epoch,
+                network_retry_budget_s=network_retry_budget_s,
+                rate_limiters=rate_limiters,
             )
         except FetchError as exc:
             code = exc.code if exc.code is not None else ERROR_CODE_FETCH_FAILED
@@ -1357,6 +1555,7 @@ def process_enumerated_event(
     cache_dir: Path,
     dry_run: bool,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
+    rate_limiters: _EndpointRateLimiters | None = None,
 ) -> schema.Game:
     """Parse one enumerated event and either log or fully persist it (T4).
 
@@ -1375,6 +1574,8 @@ def process_enumerated_event(
         network_retry_budget_s: Wall-clock budget in seconds for network-layer
             retries of each start-price request; ``0`` retries indefinitely
             (spec 002 §7).
+        rate_limiters: Shared per-endpoint limiters for this run; ``None``
+            uses the process-wide defaults (spec 002 §8).
 
     Returns:
         The parsed :class:`schema.Game`; persisted to disk unless ``dry_run``.
@@ -1383,7 +1584,11 @@ def process_enumerated_event(
     game, kickoff_source = parse_event(event)
     _log_parsed_summary(game, kickoff_source)
     if not dry_run:
-        _fetch_start_prices(game, network_retry_budget_s=network_retry_budget_s)
+        _fetch_start_prices(
+            game,
+            network_retry_budget_s=network_retry_budget_s,
+            rate_limiters=rate_limiters,
+        )
         game.status = _derive_game_status(game)
         save_game(game, cache_dir)
         logger.info("event {} wrote game file status={}", game.event_id, game.status)
@@ -1398,6 +1603,7 @@ def process_enumerated_event(
 def fetch_event_by_id(
     event_id: str,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
+    rate_limiters: _EndpointRateLimiters | None = None,
 ) -> schema.GammaEvent:
     """Fetch one event's full Gamma metadata directly by id (§8 step 4).
 
@@ -1415,6 +1621,10 @@ def fetch_event_by_id(
             the stem of a cached game file name).
         network_retry_budget_s: Wall-clock budget in seconds for network-layer
             retries of this request; ``0`` retries indefinitely (spec 002 §7).
+        rate_limiters: Shared per-endpoint limiters for this run; ``None``
+            uses the process-wide defaults (spec 002 §8). Refresh-by-id
+            requests hit Gamma ``/events`` and so share its limiter with
+            keyset pages (§8).
 
     Returns:
         The decoded :class:`schema.GammaEvent` for ``event_id``.
@@ -1425,7 +1635,9 @@ def fetch_event_by_id(
     """
     url = f"{GAMMA_EVENTS_BY_ID_URL}?id={urllib.parse.quote(str(event_id), safe='')}"
     logger.debug("GET {}", url)
-    raw = http_get_bytes(url, network_retry_budget_s=network_retry_budget_s)
+    raw = http_get_bytes(
+        url, network_retry_budget_s=network_retry_budget_s, rate_limiters=rate_limiters
+    )
     try:
         events = msgspec.json.decode(raw, type=list[schema.GammaEvent], strict=False)
     except (msgspec.ValidationError, ValueError) as exc:
@@ -1561,6 +1773,7 @@ def _process_events_in_parallel(
     dry_run: bool,
     concurrency: int,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
+    rate_limiters: _EndpointRateLimiters | None = None,
 ) -> None:
     """Process one page's events with a bounded thread pool (§10).
 
@@ -1581,6 +1794,9 @@ def _process_events_in_parallel(
         network_retry_budget_s: Wall-clock budget in seconds for network-layer
             retries of each per-event request; ``0`` retries indefinitely
             (spec 002 §7).
+        rate_limiters: Shared per-endpoint limiters for this run, passed to
+            every worker so the limits bind across the pool; ``None`` uses
+            the process-wide defaults (spec 002 §8).
 
     """
     if not events:
@@ -1595,6 +1811,7 @@ def _process_events_in_parallel(
                 cache_dir,
                 dry_run,
                 network_retry_budget_s=network_retry_budget_s,
+                rate_limiters=rate_limiters,
             )
             for event in events
         ]
@@ -1607,6 +1824,7 @@ def _reprocess_event_by_id(
     cache_dir: Path,
     dry_run: bool,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
+    rate_limiters: _EndpointRateLimiters | None = None,
 ) -> tuple[str, schema.Game | None]:
     """Fetch one cached game's fresh metadata and reprocess it (§8 step 4).
 
@@ -1624,6 +1842,8 @@ def _reprocess_event_by_id(
         network_retry_budget_s: Wall-clock budget in seconds for network-layer
             retries of this event's requests; ``0`` retries indefinitely
             (spec 002 §7).
+        rate_limiters: Shared per-endpoint limiters for this run; ``None``
+            uses the process-wide defaults (spec 002 §8).
 
     Returns:
         ``(event_id, game)`` where ``game`` is the reprocessed snapshot or
@@ -1631,7 +1851,9 @@ def _reprocess_event_by_id(
     """
     try:
         event = fetch_event_by_id(
-            event_id, network_retry_budget_s=network_retry_budget_s
+            event_id,
+            network_retry_budget_s=network_retry_budget_s,
+            rate_limiters=rate_limiters,
         )
     except FetchError as exc:
         logger.warning(
@@ -1641,7 +1863,11 @@ def _reprocess_event_by_id(
     return (
         event_id,
         process_enumerated_event(
-            event, cache_dir, dry_run, network_retry_budget_s=network_retry_budget_s
+            event,
+            cache_dir,
+            dry_run,
+            network_retry_budget_s=network_retry_budget_s,
+            rate_limiters=rate_limiters,
         ),
     )
 
@@ -1652,6 +1878,7 @@ def run_refresh_pass(
     dry_run: bool,
     concurrency: int = DEFAULT_CONCURRENCY,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
+    rate_limiters: _EndpointRateLimiters | None = None,
 ) -> None:
     """Reprocess cached games from fresh metadata fetched by id (§8 steps 4–5).
 
@@ -1673,6 +1900,9 @@ def run_refresh_pass(
             candidate count.
         network_retry_budget_s: Wall-clock budget in seconds for network-layer
             retries of each request; ``0`` retries indefinitely (spec 002 §7).
+        rate_limiters: Shared per-endpoint limiters for this run, passed to
+            every worker so refresh-by-id and start-price requests are paced
+            together; ``None`` uses the process-wide defaults (spec 002 §8).
 
     Raises:
         FetchError: Only for fatal cache-directory I/O while persisting a game;
@@ -1702,6 +1932,7 @@ def run_refresh_pass(
                 cache_dir,
                 dry_run,
                 network_retry_budget_s=network_retry_budget_s,
+                rate_limiters=rate_limiters,
             )
             for event_id in candidates
         ]
@@ -1722,6 +1953,7 @@ def enumerate_events(
     dry_run: bool,
     concurrency: int = DEFAULT_CONCURRENCY,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
+    rate_limiters: _EndpointRateLimiters | None = None,
 ) -> list[schema.GammaEvent]:
     """Enumerate soccer events with resumable keyset pagination.
 
@@ -1753,6 +1985,9 @@ def enumerate_events(
             (:data:`DEFAULT_CONCURRENCY`); clamped to the events on the page.
         network_retry_budget_s: Wall-clock budget in seconds for network-layer
             retries of each request; ``0`` retries indefinitely (spec 002 §7).
+        rate_limiters: Shared per-endpoint limiters for this run; ``None``
+            uses the process-wide defaults (spec 002 §8). The same instance
+            paces keyset pages and every per-event worker request.
 
     Returns:
         The events counted toward the run's cap, in enumeration order. An
@@ -1780,7 +2015,10 @@ def enumerate_events(
 
     while True:
         page = fetch_events_page(
-            state.next_cursor, page_size, network_retry_budget_s=network_retry_budget_s
+            state.next_cursor,
+            page_size,
+            network_retry_budget_s=network_retry_budget_s,
+            rate_limiters=rate_limiters,
         )
 
         known_ids = set(state.event_ids)
@@ -1821,6 +2059,7 @@ def enumerate_events(
             dry_run,
             concurrency,
             network_retry_budget_s=network_retry_budget_s,
+            rate_limiters=rate_limiters,
         )
         logger.debug(
             "page done: {} event(s), {} new; cursor {}",
@@ -1880,6 +2119,30 @@ def _non_negative_int(value: str) -> int:
     return parsed
 
 
+def _rate_limit_factor(value: str) -> float:
+    """Parse a command-line argument as a rate-limit factor in ``(0, 1]``.
+
+    Args:
+        value: The raw argument string.
+
+    Returns:
+        The parsed factor, which satisfies ``0 < value <= 1``
+        (spec 002 §8, §11).
+
+    Raises:
+        argparse.ArgumentTypeError: When the value is not a float in
+            ``(0, 1]``.
+
+    """
+    try:
+        parsed = float(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"{value} must be a float in (0, 1]") from exc
+    if not 0 < parsed <= 1:
+        raise argparse.ArgumentTypeError(f"{value} must be in (0, 1]")
+    return parsed
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     """Parse the command-line arguments (spec §11).
 
@@ -1896,8 +2159,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     Returns:
         The parsed namespace with ``cache_dir``, ``max_events``, ``dry_run``,
-        ``concurrency``, ``network_retry_budget``, ``refresh``, and
-        ``refresh_fails`` attributes.
+        ``concurrency``, ``network_retry_budget``, ``rate_limit_factor``,
+        ``refresh``, and ``refresh_fails`` attributes.
 
     """
     parser = argparse.ArgumentParser(
@@ -1938,6 +2201,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         f"per request; 0 retries indefinitely (default: {DEFAULT_NETWORK_RETRY_BUDGET_S}).",
     )
     parser.add_argument(
+        "--rate-limit-factor",
+        type=_rate_limit_factor,
+        default=DEFAULT_RATE_LIMIT_FACTOR,
+        metavar="F",
+        help="Fraction of the documented per-endpoint rate limits to use, in "
+        f"(0, 1]; 1.0 is the documented limit (default: {DEFAULT_RATE_LIMIT_FACTOR}).",
+    )
+    parser.add_argument(
         "--refresh",
         action="store_true",
         help="Reprocess every cached game regardless of status by re-fetching each "
@@ -1960,7 +2231,9 @@ def main() -> int:
     With ``--refresh`` or ``--refresh-fails`` the enumeration walk is skipped
     entirely and cached games are rebuilt from fresh metadata fetched by id
     (§8 steps 4–5); when both flags are given ``--refresh`` wins, as documented
-    in :func:`parse_args`.
+    in :func:`parse_args`. One :class:`_EndpointRateLimiters` built from
+    ``--rate-limit-factor`` is shared by every worker in either mode
+    (spec 002 §8).
 
     On success outside ``--dry-run`` the cached game snapshots' totals are
     logged as one summary line: complete, incomplete, unreadable (T8, spec
@@ -1977,6 +2250,14 @@ def main() -> int:
     """
     args = parse_args()
     cache_dir = Path(args.cache_dir)
+    rate_limiters = _EndpointRateLimiters(rate_limit_factor=args.rate_limit_factor)
+    logger.info(
+        "rate limiter: factor={} gamma /events min interval={:.4f}s, "
+        "data-api /v2/prices-history min interval={:.4f}s",
+        rate_limiters.rate_limit_factor,
+        rate_limiters.gamma.interval_s,
+        rate_limiters.data.interval_s,
+    )
     try:
         refresh_mode = args.refresh or args.refresh_fails
         if refresh_mode and args.refresh and args.refresh_fails:
@@ -1990,6 +2271,7 @@ def main() -> int:
                 dry_run=args.dry_run,
                 concurrency=args.concurrency,
                 network_retry_budget_s=args.network_retry_budget,
+                rate_limiters=rate_limiters,
             )
         else:
             enumerate_events(
@@ -1998,6 +2280,7 @@ def main() -> int:
                 args.dry_run,
                 concurrency=args.concurrency,
                 network_retry_budget_s=args.network_retry_budget,
+                rate_limiters=rate_limiters,
             )
         if not args.dry_run:
             _log_game_file_summary(cache_dir)  # T8: report the run's totals
