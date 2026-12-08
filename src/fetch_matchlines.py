@@ -40,6 +40,16 @@ This module implements spec 001 tasks **T2–T8**:
   ``docs/polymarket/rate_limits.md``) scaled by ``--rate-limit-factor``
   before opening a connection.
 
+* Spec 002 T3 — keep-alive connection reuse (§9): each worker thread owns a
+  small cache of ``HTTPSConnection`` objects keyed by host
+  (:class:`_ThreadedConnectionCache`); a successful 2xx response's body is
+  read in full and its connection stays in the thread's cache for the next
+  request to the same host, while any exception, non-2xx status, or
+  ``Connection: close`` response discards and closes the connection so the
+  next attempt opens a fresh connection. Connections are never shared
+  across threads, and the per-endpoint rate limiter (T2) still paces every
+  attempt, reused or not.
+
 * T7 — refresh flags and concurrency (§8 steps 4–5, §11): ``--refresh`` /
   ``--refresh-fails`` reprocess cached games by re-fetching each event's full
   Gamma metadata **by id** (markets can be added after the first pass); a
@@ -73,7 +83,6 @@ import time
 import unicodedata
 import urllib.error
 import urllib.parse
-import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import UTC, date, datetime
 from email.utils import parsedate_to_datetime
@@ -352,7 +361,7 @@ def _network_error_errno(exc: OSError | http.client.HTTPException) -> int | None
     return None
 
 
-def _retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:
+def _retry_delay(retry_after_header: str | None, attempt: int) -> float:
     """Compute the delay before retrying a throttled request (§10).
 
     Honors the server's ``Retry-After`` header when present — clamped to
@@ -360,20 +369,82 @@ def _retry_delay(exc: urllib.error.HTTPError, attempt: int) -> float:
     otherwise falls back to :func:`_backoff_delay`.
 
     Args:
-        exc: The throttling HTTP response currently being retried.
+        retry_after_header: Raw ``Retry-After`` header value of the throttling
+            response currently being retried, or ``None`` when it sent none.
         attempt: One-based number of the attempt that just failed.
 
     Returns:
         Seconds to sleep before the next attempt.
 
     """
-    headers = exc.headers
-    retry_after = _parse_retry_after(
-        headers.get("Retry-After") if headers is not None else None
-    )
+    retry_after = _parse_retry_after(retry_after_header)
     if retry_after is not None:
         return min(retry_after, RETRY_AFTER_MAX_S)
     return _backoff_delay(attempt)
+
+
+def _is_connection_close(header_value: str | None) -> bool:
+    """Return whether a ``Connection`` response header asks to close (§9).
+
+    The header is a comma-separated token list, so ``"close"`` is matched
+    per token, case-insensitively (e.g. ``"keep-alive, close"`` counts).
+    A missing header never counts as close here; the response's own
+    ``will_close`` flag additionally covers HTTP/1.0-style closes that are
+    implied rather than spelled out in the header.
+
+    Args:
+        header_value: Raw ``Connection`` header value, or ``None`` when the
+            response sent none.
+
+    Returns:
+        ``True`` when any token of the header is ``close``.
+
+    """
+    if header_value is None:
+        return False
+    return any(token.strip().lower() == "close" for token in header_value.split(","))
+
+
+def _parse_request_url(url: str) -> tuple[str, str, int, str]:
+    """Split an absolute URL into connection parameters and a request selector.
+
+    The selector is the path (``"/"`` when empty) plus the query string when
+    present — exactly the request target sent on the wire (§9). The port
+    defaults to 443 for ``https`` and 80 for ``http``.
+
+    Args:
+        url: Absolute URL to request.
+
+    Returns:
+        ``(scheme, host, port, selector)`` for the request.
+
+    Raises:
+        FetchError: When the URL has no supported scheme or host, or its
+            port is malformed; coded :data:`ERROR_CODE_NETWORK` since no
+            request could be attempted at all.
+
+    """
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname
+    if scheme not in {"http", "https"} or host is None:
+        raise FetchError(
+            f"unsupported or malformed URL {url!r}: expected an absolute "
+            "http(s) URL with a host",
+            code=ERROR_CODE_NETWORK,
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise FetchError(
+            f"malformed port in URL {url!r}: {exc}", code=ERROR_CODE_NETWORK
+        ) from exc
+    if port is None:
+        port = 443 if scheme == "https" else 80
+    selector = parsed.path or "/"
+    if parsed.query:
+        selector = f"{selector}?{parsed.query}"
+    return (scheme, host, port, selector)
 
 
 def _http_error_code(status: int, exhausted: bool) -> str:
@@ -525,14 +596,155 @@ class _EndpointRateLimiters:
             self.data.wait()
 
 
+class _ThreadedConnectionCache:
+    """Per-thread cache of keep-alive connections keyed by host (spec 002 §9).
+
+    Each thread owns at most one ``HTTPSConnection`` per host (scheme and
+    port included in the key), held in :class:`threading.local` storage, so
+    a connection is only ever used by the thread that created it and is
+    never shared across threads. Connections stay in the owner's cache
+    after a fully read 2xx response and are reused by that thread's next
+    request to the same host; :meth:`discard` removes and closes a
+    connection — after any exception, any non-2xx status, or a
+    ``Connection: close`` response — so the next attempt opens a fresh TLS
+    connection. When a worker thread exits, its cached connections are
+    released with its thread-local storage. One instance is created per run
+    in :func:`main` and shared by every worker, exactly like the rate
+    limiters: sharing the cache object does not share connections, because
+    the connections themselves live in per-thread storage.
+    """
+
+    def __init__(self) -> None:
+        """Create an empty cache; each thread's connections start absent."""
+        self._local = threading.local()
+
+    @staticmethod
+    def _cache_key(scheme: str, host: str, port: int) -> str:
+        """Build the cache key for one endpoint origin.
+
+        Args:
+            scheme: URL scheme, ``"https"`` or ``"http"``.
+            host: URL host name.
+            port: Effective port for the scheme/host.
+
+        Returns:
+            The ``"<scheme>://<host>:<port>"`` key, also used in log lines.
+
+        """
+        return f"{scheme}://{host}:{port}"
+
+    def _thread_connections(self) -> dict[str, http.client.HTTPConnection]:
+        """Return the calling thread's connection dict, creating it on demand.
+
+        Returns:
+            The calling thread's ``{cache key: connection}`` mapping. Only
+            ever touched by its owning thread, so no locking is needed.
+
+        """
+        connections: dict[str, http.client.HTTPConnection] | None = getattr(
+            self._local, "connections", None
+        )
+        if connections is None:
+            connections = {}
+            self._local.connections = connections
+        return connections
+
+    def get_or_create(
+        self, scheme: str, host: str, port: int
+    ) -> http.client.HTTPConnection:
+        """Return this thread's keep-alive connection for an origin (§9).
+
+        Reuses the cached connection when this thread already holds one for
+        the origin, otherwise creates and caches a new
+        ``HTTPSConnection`` (or ``HTTPConnection`` for ``http`` URLs) with
+        the :data:`HTTP_TIMEOUT_S` timeout. The connection is not opened
+        yet — ``http.client`` connects lazily on the first request. Either
+        way the outcome is logged at debug level with the thread name, so
+        consecutive requests to one host show reuse in the logs.
+
+        Args:
+            scheme: URL scheme, ``"https"`` or ``"http"``.
+            host: URL host name.
+            port: Effective port for the scheme/host.
+
+        Returns:
+            This thread's connection for the origin, ready for a request.
+
+        """
+        key = self._cache_key(scheme, host, port)
+        connections = self._thread_connections()
+        existing = connections.get(key)
+        if existing is not None:
+            logger.debug(
+                "reusing keep-alive connection to {} (thread {})",
+                key,
+                threading.current_thread().name,
+            )
+            return existing
+        created: http.client.HTTPConnection = (
+            http.client.HTTPSConnection(host, port=port, timeout=HTTP_TIMEOUT_S)
+            if scheme == "https"
+            else http.client.HTTPConnection(host, port=port, timeout=HTTP_TIMEOUT_S)
+        )
+        connections[key] = created
+        logger.debug(
+            "opening new connection to {} (thread {})",
+            key,
+            threading.current_thread().name,
+        )
+        return created
+
+    def discard(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        connection: http.client.HTTPConnection,
+        reason: str,
+    ) -> None:
+        """Discard a connection so it is never reused again (§9).
+
+        Removes the connection from this thread's cache (when it is the
+        cached one for the origin) and closes it. Closing is best-effort:
+        a failure to close is logged at debug level and never masks the
+        original error that led to the discard.
+
+        Args:
+            scheme: URL scheme of the discarded connection's origin.
+            host: Host name of the discarded connection's origin.
+            port: Effective port of the discarded connection's origin.
+            connection: The connection to remove and close.
+            reason: Why the connection is being discarded, for the log line
+                (e.g. an exception name, an HTTP status, or
+                ``"Connection: close"``).
+
+        """
+        key = self._cache_key(scheme, host, port)
+        connections = self._thread_connections()
+        if connections.get(key) is connection:
+            del connections[key]
+        try:
+            connection.close()
+        except (OSError, http.client.HTTPException) as exc:
+            logger.debug("closing discarded connection to {} failed: {}", key, exc)
+        logger.debug("discarded connection to {}: {}", key, reason)
+
+
 _DEFAULT_RATE_LIMITERS = _EndpointRateLimiters()
 """Process-wide default limiters used when a caller passes no ``rate_limiters``."""
+
+_DEFAULT_CONNECTION_CACHE = _ThreadedConnectionCache()
+"""Process-wide default cache used when a caller passes no ``connection_cache``.
+
+Connections still live in per-thread storage inside it, so sharing this
+object across threads never shares a connection between them (§9)."""
 
 
 def http_get_bytes(
     url: str,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
     rate_limiters: _EndpointRateLimiters | None = None,
+    connection_cache: _ThreadedConnectionCache | None = None,
 ) -> bytes:
     """Perform a GET request and return the raw response body (§10; spec 002 T1).
 
@@ -557,12 +769,28 @@ def http_get_bytes(
     limiter for ``url``'s endpoint (§8), so retries count against the same
     per-endpoint budget as first attempts.
 
+    Keep-alive (spec 002 §9): each attempt acquires this thread's cached
+    connection to the URL's host from ``connection_cache`` — reusing the
+    connection a previous 2xx response on this thread left behind, or
+    opening a fresh one — and sends ``GET <path> HTTP/1.1`` with the
+    ``User-Agent`` header over it. A 2xx response's body is read in full
+    and its connection returned to the cache, unless the response asks to
+    close (``Connection: close`` / ``will_close``). Any exception and any
+    non-2xx status discard and close the connection instead, so it is
+    never reused; the retry then opens a fresh connection. Redirects are
+    not followed: like every other non-2xx status, a 3xx surfaces as a
+    :class:`FetchError` (``http_3xx``) after its connection is discarded.
+
     Args:
         url: Absolute HTTPS URL to request.
         network_retry_budget_s: Wall-clock budget in seconds for network-layer
             retries of this one request; ``0`` retries indefinitely.
         rate_limiters: Shared per-endpoint limiters for this run; ``None``
             uses the process-wide :data:`_DEFAULT_RATE_LIMITERS`.
+        connection_cache: Per-thread keep-alive connection cache for this
+            run; ``None`` uses the process-wide
+            :data:`_DEFAULT_CONNECTION_CACHE`. Connections themselves are
+            held per thread either way (§9).
 
     Raises:
         FetchError: After the relevant budget is exhausted or on a
@@ -571,6 +799,7 @@ def http_get_bytes(
             ``"http_429_exhausted"``, or ``"network_error"``).
 
     """
+    scheme, host, port, selector = _parse_request_url(url)
     started_at = time.monotonic()
     deadline = (
         None if network_retry_budget_s == 0 else started_at + network_retry_budget_s
@@ -581,46 +810,89 @@ def http_get_bytes(
     effective_rate_limiters = (
         _DEFAULT_RATE_LIMITERS if rate_limiters is None else rate_limiters
     )
+    effective_connection_cache = (
+        _DEFAULT_CONNECTION_CACHE if connection_cache is None else connection_cache
+    )
     while True:
         attempt += 1
         effective_rate_limiters.wait_for_url(url)
-        request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        connection = effective_connection_cache.get_or_create(scheme, host, port)
         try:
-            with urllib.request.urlopen(request, timeout=HTTP_TIMEOUT_S) as response:
-                return response.read()
-        except urllib.error.HTTPError as exc:
-            throttle_failures += 1
-            retryable_status = exc.code in RETRYABLE_HTTP_STATUSES
-            if retryable_status and throttle_failures < MAX_HTTP_ATTEMPTS:
-                delay = _retry_delay(exc, throttle_failures)
-                elapsed_s = time.monotonic() - started_at
-                logger.warning(
-                    "HTTP {} from {}: {} after {:.1f}s elapsed "
-                    "(attempt {}, throttle failure {}/{}); retrying in {:.1f}s",
-                    exc.code,
-                    url,
-                    type(exc).__name__,
-                    elapsed_s,
-                    attempt,
-                    throttle_failures,
-                    MAX_HTTP_ATTEMPTS,
-                    delay,
+            connection.request(
+                "GET",
+                selector,
+                headers={
+                    "User-Agent": USER_AGENT,
+                    "Accept-Encoding": "identity",
+                    "Connection": "keep-alive",
+                },
+            )
+            response = connection.getresponse()
+            status = response.status
+            if not 200 <= status < 300:
+                # Never reuse a connection after a non-2xx response (§9):
+                # discard it before any retry or failure is reported, so
+                # the next attempt opens a fresh connection.
+                retry_after_header = response.getheader("Retry-After")
+                effective_connection_cache.discard(
+                    scheme, host, port, connection, f"HTTP {status} response"
                 )
-                time.sleep(delay)
-                continue
-            elapsed_s = time.monotonic() - started_at
-            raise FetchError(
-                f"HTTP {exc.code} from {url} failed after {attempt} attempt(s) "
-                f"over {elapsed_s:.1f}s; cache is resumable and a rerun "
-                "continues from the saved cursor",
-                code=_http_error_code(exc.code, exhausted=retryable_status),
-            ) from exc
+                throttle_failures += 1
+                retryable_status = status in RETRYABLE_HTTP_STATUSES
+                if retryable_status and throttle_failures < MAX_HTTP_ATTEMPTS:
+                    delay = _retry_delay(retry_after_header, throttle_failures)
+                    elapsed_s = time.monotonic() - started_at
+                    logger.warning(
+                        "HTTP {} from {} after {:.1f}s elapsed "
+                        "(attempt {}, throttle failure {}/{}); retrying in {:.1f}s",
+                        status,
+                        url,
+                        elapsed_s,
+                        attempt,
+                        throttle_failures,
+                        MAX_HTTP_ATTEMPTS,
+                        delay,
+                    )
+                    time.sleep(delay)
+                    continue
+                elapsed_s = time.monotonic() - started_at
+                raise FetchError(
+                    f"HTTP {status} from {url} failed after {attempt} attempt(s) "
+                    f"over {elapsed_s:.1f}s; cache is resumable and a rerun "
+                    "continues from the saved cursor",
+                    code=_http_error_code(status, exhausted=retryable_status),
+                )
+            body = response.read()
+            if response.will_close or _is_connection_close(
+                response.getheader("Connection")
+            ):
+                effective_connection_cache.discard(
+                    scheme, host, port, connection, "Connection: close response"
+                )
+            else:
+                logger.debug(
+                    "connection to {}://{}:{} kept in cache for reuse (thread {})",
+                    scheme,
+                    host,
+                    port,
+                    threading.current_thread().name,
+                )
+            return body
         except (
             urllib.error.URLError,
             OSError,
             TimeoutError,
             http.client.HTTPException,
         ) as exc:
+            # Never reuse a connection after any exception (§9): discard it
+            # so the retry (or a later request) opens a fresh connection.
+            effective_connection_cache.discard(
+                scheme,
+                host,
+                port,
+                connection,
+                f"{type(exc).__name__}: {exc}",
+            )
             # The GETs are idempotent, and a stalled TLS handshake to one CDN
             # edge is transient, so retry until the time budget is spent (§10;
             # spec 002 §7). Throttling failures above keep their own counter.
@@ -687,6 +959,7 @@ def fetch_events_page(
     page_size: int,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
     rate_limiters: _EndpointRateLimiters | None = None,
+    connection_cache: _ThreadedConnectionCache | None = None,
 ) -> schema.GammaEventsPage:
     """Fetch one page of soccer events from the Gamma keyset endpoint.
 
@@ -697,6 +970,8 @@ def fetch_events_page(
             retries of this request; ``0`` retries indefinitely (spec 002 §7).
         rate_limiters: Shared per-endpoint limiters for this run; ``None``
             uses the process-wide defaults (spec 002 §8).
+        connection_cache: Per-thread keep-alive connection cache for this
+            run; ``None`` uses the process-wide defaults (spec 002 §9).
 
     Returns:
         The decoded page: its events plus the ``next_cursor`` for the next
@@ -709,7 +984,10 @@ def fetch_events_page(
     url = build_events_url(cursor, page_size)
     logger.debug("GET {}", url)
     raw = http_get_bytes(
-        url, network_retry_budget_s=network_retry_budget_s, rate_limiters=rate_limiters
+        url,
+        network_retry_budget_s=network_retry_budget_s,
+        rate_limiters=rate_limiters,
+        connection_cache=connection_cache,
     )
     try:
         return msgspec.json.decode(raw, type=schema.GammaEventsPage, strict=False)
@@ -752,6 +1030,7 @@ def fetch_start_price(
     as_of_epoch: int,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
     rate_limiters: _EndpointRateLimiters | None = None,
+    connection_cache: _ThreadedConnectionCache | None = None,
 ) -> schema.PricesHistoryPage:
     """Fetch the kickoff price observations for one outcome token via ``as_of``.
 
@@ -763,6 +1042,8 @@ def fetch_start_price(
             retries of this request; ``0`` retries indefinitely (spec 002 §7).
         rate_limiters: Shared per-endpoint limiters for this run; ``None``
             uses the process-wide defaults (spec 002 §8).
+        connection_cache: Per-thread keep-alive connection cache for this
+            run; ``None`` uses the process-wide defaults (spec 002 §9).
 
     Returns:
         The decoded page. ``data`` is empty when no observation exists at or
@@ -776,7 +1057,10 @@ def fetch_start_price(
     url = build_prices_url(token_id, as_of_epoch)
     logger.debug("GET {}", url)
     raw = http_get_bytes(
-        url, network_retry_budget_s=network_retry_budget_s, rate_limiters=rate_limiters
+        url,
+        network_retry_budget_s=network_retry_budget_s,
+        rate_limiters=rate_limiters,
+        connection_cache=connection_cache,
     )
     try:
         return msgspec.json.decode(raw, type=schema.PricesHistoryPage, strict=False)
@@ -1463,6 +1747,7 @@ def _fetch_start_prices(
     game: schema.Game,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
     rate_limiters: _EndpointRateLimiters | None = None,
+    connection_cache: _ThreadedConnectionCache | None = None,
 ) -> None:
     """Populate ``start_price`` for every mapped line with one ``as_of`` read.
 
@@ -1479,6 +1764,8 @@ def _fetch_start_prices(
             (spec 002 §7).
         rate_limiters: Shared per-endpoint limiters for this run; ``None``
             uses the process-wide defaults (spec 002 §8).
+        connection_cache: Per-thread keep-alive connection cache for this
+            run; ``None`` uses the process-wide defaults (spec 002 §9).
 
     """
     epoch = kickoff_epoch(game.kickoff)
@@ -1492,6 +1779,7 @@ def _fetch_start_prices(
                 epoch,
                 network_retry_budget_s=network_retry_budget_s,
                 rate_limiters=rate_limiters,
+                connection_cache=connection_cache,
             )
         except FetchError as exc:
             code = exc.code if exc.code is not None else ERROR_CODE_FETCH_FAILED
@@ -1556,6 +1844,7 @@ def process_enumerated_event(
     dry_run: bool,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
     rate_limiters: _EndpointRateLimiters | None = None,
+    connection_cache: _ThreadedConnectionCache | None = None,
 ) -> schema.Game:
     """Parse one enumerated event and either log or fully persist it (T4).
 
@@ -1576,6 +1865,8 @@ def process_enumerated_event(
             (spec 002 §7).
         rate_limiters: Shared per-endpoint limiters for this run; ``None``
             uses the process-wide defaults (spec 002 §8).
+        connection_cache: Per-thread keep-alive connection cache for this
+            run; ``None`` uses the process-wide defaults (spec 002 §9).
 
     Returns:
         The parsed :class:`schema.Game`; persisted to disk unless ``dry_run``.
@@ -1588,6 +1879,7 @@ def process_enumerated_event(
             game,
             network_retry_budget_s=network_retry_budget_s,
             rate_limiters=rate_limiters,
+            connection_cache=connection_cache,
         )
         game.status = _derive_game_status(game)
         save_game(game, cache_dir)
@@ -1604,6 +1896,7 @@ def fetch_event_by_id(
     event_id: str,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
     rate_limiters: _EndpointRateLimiters | None = None,
+    connection_cache: _ThreadedConnectionCache | None = None,
 ) -> schema.GammaEvent:
     """Fetch one event's full Gamma metadata directly by id (§8 step 4).
 
@@ -1625,6 +1918,8 @@ def fetch_event_by_id(
             uses the process-wide defaults (spec 002 §8). Refresh-by-id
             requests hit Gamma ``/events`` and so share its limiter with
             keyset pages (§8).
+        connection_cache: Per-thread keep-alive connection cache for this
+            run; ``None`` uses the process-wide defaults (spec 002 §9).
 
     Returns:
         The decoded :class:`schema.GammaEvent` for ``event_id``.
@@ -1636,7 +1931,10 @@ def fetch_event_by_id(
     url = f"{GAMMA_EVENTS_BY_ID_URL}?id={urllib.parse.quote(str(event_id), safe='')}"
     logger.debug("GET {}", url)
     raw = http_get_bytes(
-        url, network_retry_budget_s=network_retry_budget_s, rate_limiters=rate_limiters
+        url,
+        network_retry_budget_s=network_retry_budget_s,
+        rate_limiters=rate_limiters,
+        connection_cache=connection_cache,
     )
     try:
         events = msgspec.json.decode(raw, type=list[schema.GammaEvent], strict=False)
@@ -1774,6 +2072,7 @@ def _process_events_in_parallel(
     concurrency: int,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
     rate_limiters: _EndpointRateLimiters | None = None,
+    connection_cache: _ThreadedConnectionCache | None = None,
 ) -> None:
     """Process one page's events with a bounded thread pool (§10).
 
@@ -1797,6 +2096,10 @@ def _process_events_in_parallel(
         rate_limiters: Shared per-endpoint limiters for this run, passed to
             every worker so the limits bind across the pool; ``None`` uses
             the process-wide defaults (spec 002 §8).
+        connection_cache: Per-thread keep-alive connection cache for this
+            run, passed to every worker so each reuses its own connections
+            across the events it processes; ``None`` uses the process-wide
+            defaults (spec 002 §9).
 
     """
     if not events:
@@ -1812,6 +2115,7 @@ def _process_events_in_parallel(
                 dry_run,
                 network_retry_budget_s=network_retry_budget_s,
                 rate_limiters=rate_limiters,
+                connection_cache=connection_cache,
             )
             for event in events
         ]
@@ -1825,6 +2129,7 @@ def _reprocess_event_by_id(
     dry_run: bool,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
     rate_limiters: _EndpointRateLimiters | None = None,
+    connection_cache: _ThreadedConnectionCache | None = None,
 ) -> tuple[str, schema.Game | None]:
     """Fetch one cached game's fresh metadata and reprocess it (§8 step 4).
 
@@ -1844,6 +2149,8 @@ def _reprocess_event_by_id(
             (spec 002 §7).
         rate_limiters: Shared per-endpoint limiters for this run; ``None``
             uses the process-wide defaults (spec 002 §8).
+        connection_cache: Per-thread keep-alive connection cache for this
+            run; ``None`` uses the process-wide defaults (spec 002 §9).
 
     Returns:
         ``(event_id, game)`` where ``game`` is the reprocessed snapshot or
@@ -1854,6 +2161,7 @@ def _reprocess_event_by_id(
             event_id,
             network_retry_budget_s=network_retry_budget_s,
             rate_limiters=rate_limiters,
+            connection_cache=connection_cache,
         )
     except FetchError as exc:
         logger.warning(
@@ -1868,6 +2176,7 @@ def _reprocess_event_by_id(
             dry_run,
             network_retry_budget_s=network_retry_budget_s,
             rate_limiters=rate_limiters,
+            connection_cache=connection_cache,
         ),
     )
 
@@ -1879,6 +2188,7 @@ def run_refresh_pass(
     concurrency: int = DEFAULT_CONCURRENCY,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
     rate_limiters: _EndpointRateLimiters | None = None,
+    connection_cache: _ThreadedConnectionCache | None = None,
 ) -> None:
     """Reprocess cached games from fresh metadata fetched by id (§8 steps 4–5).
 
@@ -1903,6 +2213,10 @@ def run_refresh_pass(
         rate_limiters: Shared per-endpoint limiters for this run, passed to
             every worker so refresh-by-id and start-price requests are paced
             together; ``None`` uses the process-wide defaults (spec 002 §8).
+        connection_cache: Per-thread keep-alive connection cache for this
+            run, passed to every worker so each reuses its own connections
+            across the events it reprocesses; ``None`` uses the process-wide
+            defaults (spec 002 §9).
 
     Raises:
         FetchError: Only for fatal cache-directory I/O while persisting a game;
@@ -1933,6 +2247,7 @@ def run_refresh_pass(
                 dry_run,
                 network_retry_budget_s=network_retry_budget_s,
                 rate_limiters=rate_limiters,
+                connection_cache=connection_cache,
             )
             for event_id in candidates
         ]
@@ -1954,6 +2269,7 @@ def enumerate_events(
     concurrency: int = DEFAULT_CONCURRENCY,
     network_retry_budget_s: float = DEFAULT_NETWORK_RETRY_BUDGET_S,
     rate_limiters: _EndpointRateLimiters | None = None,
+    connection_cache: _ThreadedConnectionCache | None = None,
 ) -> list[schema.GammaEvent]:
     """Enumerate soccer events with resumable keyset pagination.
 
@@ -1988,6 +2304,10 @@ def enumerate_events(
         rate_limiters: Shared per-endpoint limiters for this run; ``None``
             uses the process-wide defaults (spec 002 §8). The same instance
             paces keyset pages and every per-event worker request.
+        connection_cache: Per-thread keep-alive connection cache for this
+            run; ``None`` uses the process-wide defaults (spec 002 §9). The
+            same instance gives the main thread's page fetches and every
+            worker thread their own reusable connections.
 
     Returns:
         The events counted toward the run's cap, in enumeration order. An
@@ -2019,6 +2339,7 @@ def enumerate_events(
             page_size,
             network_retry_budget_s=network_retry_budget_s,
             rate_limiters=rate_limiters,
+            connection_cache=connection_cache,
         )
 
         known_ids = set(state.event_ids)
@@ -2060,6 +2381,7 @@ def enumerate_events(
             concurrency,
             network_retry_budget_s=network_retry_budget_s,
             rate_limiters=rate_limiters,
+            connection_cache=connection_cache,
         )
         logger.debug(
             "page done: {} event(s), {} new; cursor {}",
@@ -2233,7 +2555,9 @@ def main() -> int:
     (§8 steps 4–5); when both flags are given ``--refresh`` wins, as documented
     in :func:`parse_args`. One :class:`_EndpointRateLimiters` built from
     ``--rate-limit-factor`` is shared by every worker in either mode
-    (spec 002 §8).
+    (spec 002 §8), and so is one :class:`_ThreadedConnectionCache` whose
+    per-thread connections give every worker keep-alive reuse without ever
+    sharing a connection across threads (spec 002 §9).
 
     On success outside ``--dry-run`` the cached game snapshots' totals are
     logged as one summary line: complete, incomplete, unreadable (T8, spec
@@ -2251,6 +2575,10 @@ def main() -> int:
     args = parse_args()
     cache_dir = Path(args.cache_dir)
     rate_limiters = _EndpointRateLimiters(rate_limit_factor=args.rate_limit_factor)
+    connection_cache = _ThreadedConnectionCache()
+    logger.info(
+        "keep-alive: one connection per thread per host (debug logs show reuse)"
+    )
     logger.info(
         "rate limiter: factor={} gamma /events min interval={:.4f}s, "
         "data-api /v2/prices-history min interval={:.4f}s",
@@ -2272,6 +2600,7 @@ def main() -> int:
                 concurrency=args.concurrency,
                 network_retry_budget_s=args.network_retry_budget,
                 rate_limiters=rate_limiters,
+                connection_cache=connection_cache,
             )
         else:
             enumerate_events(
@@ -2281,6 +2610,7 @@ def main() -> int:
                 concurrency=args.concurrency,
                 network_retry_budget_s=args.network_retry_budget,
                 rate_limiters=rate_limiters,
+                connection_cache=connection_cache,
             )
         if not args.dry_run:
             _log_game_file_summary(cache_dir)  # T8: report the run's totals
