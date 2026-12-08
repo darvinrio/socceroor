@@ -50,8 +50,8 @@ each task the human reviews and commits, and the commit hash replaces
   - Human verifiable state: `uv run python src/fetch_matchlines.py --max-events 1` writes `data/cache/polymarket/games/<event_id>.json` with `start_price` populated for each mapped line (resolution may still be `pending`).
   - Reviewer criterion: only `token_id` and `as_of` are sent (no `bucket_seconds`, `start`, `end`, `interval`, `cursor`); `resolution_seconds` is recorded per point; empty `data` is stored as `start_price: null` plus a note.
 
-- [ ] **T5. Resolution derivation and game status**
-  - Commit: `pending`
+- [x] **T5. Resolution derivation and game status**
+  - Commit: `88c0e66`
   - Human verifiable state: a finished past game file shows `won`/`lost` per line, and `status: "complete"` appears only when all three lines have ids, a resolution, and a start price.
   - Reviewer criterion: the Yes token is used consistently; `outcomePrices` are aligned with `outcomes`; `umaResolutionStatus` and `closed` are checked; every anomaly is explained in `notes`.
 
