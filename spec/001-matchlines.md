@@ -55,8 +55,8 @@ each task the human reviews and commits, and the commit hash replaces
   - Human verifiable state: a finished past game file shows `won`/`lost` per line, and `status: "complete"` appears only when all three lines have ids, a resolution, and a start price.
   - Reviewer criterion: the Yes token is used consistently; `outcomePrices` are aligned with `outcomes`; `umaResolutionStatus` and `closed` are checked; every anomaly is explained in `notes`.
 
-- [ ] **T6. Retry, backoff, and per-line errors**
-  - Commit: `pending`
+- [x] **T6. Retry, backoff, and per-line errors**
+  - Commit: `c86fa91`
   - Human verifiable state: a run that hits throttling logs retries and still completes; a failed line carries a machine-readable `error` while other games continue.
   - Reviewer criterion: `Retry-After` is honored; at most five attempts; `400`/`404` are recorded per line and do not abort; all logging goes through loguru.
 
