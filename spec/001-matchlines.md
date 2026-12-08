@@ -1,34 +1,103 @@
-# Spec: Polymarket soccer moneyline snapshot
+# Spec 001: Polymarket soccer moneyline snapshot
 
-## 1. Purpose
+## 1. Overall task
 
-Build a **one-off, resumable batch script** that pulls, for every soccer game on
-Polymarket:
+Build a **one-off, resumable batch script** (`src/fetch_matchlines.py`) that
+pulls, for every soccer game on Polymarket:
 
-1. **Resolution data** — final result of the three moneyline outcomes (home win,
-   away win, draw), plus the game's score/status.
-2. **Price at game start** — a single point-in-time price for each of those three
-   outcomes at kickoff.
+1. **Resolution data** — final result of the three moneyline outcomes (home
+   win, away win, draw), plus the game's score/status.
+2. **Price at game start** — a single point-in-time price for each of those
+   three outcomes at kickoff.
 
-There is **no cron job, no live polling, and no time-series capture**. All required
-values are final and static once a game resolves, so a single backfill plus manual
-rechecks is sufficient.
+There is **no cron job, no live polling, and no time-series capture**. All
+required values are final and static once a game resolves, so a single backfill
+plus manual rechecks is sufficient.
 
-## 2. Decisions
+## 2. Adjacent tasks
 
-| Topic | Decision |
+- **Downstream ingestion** of `data/cache/polymarket/games/*.json` into
+  polars/dbt for analysis (separate spec).
+- **Post-match rechecks**: manual `--refresh-fails` runs after match days to
+  fill in games that were pending (part of this spec, tasks T7–T8).
+- **Out of scope, separate specs**: live polling/time-series capture, other
+  market types (spreads, totals, props, exact score, corners, halves), and CLOB
+  streaming.
+
+## 3. TODO list
+
+Execute in order. Do not start a task without explicit human permission. After
+each task the human reviews and commits, and the commit hash replaces
+`pending`.
+
+- [ ] **T1. Schema module (`src/schema.py`)**
+  - Commit: `pending`
+  - Human verifiable state: `uv run python -c "from src.schema import State, Game, Line, StartPrice"` exits 0, and `uv run ty check` reports zero errors.
+  - Reviewer criterion: structs cover every field of the output contract in §7; all fields fully annotated; no `Any`, no `type: ignore`.
+
+- [ ] **T2. Gamma enumeration with resumable state**
+  - Commit: `pending`
+  - Human verifiable state: `uv run python src/fetch_matchlines.py --max-events 5 --dry-run` logs five events and writes `data/cache/polymarket/state.json` containing `event_ids` and a cursor; a second run resumes from that cursor instead of page one.
+  - Reviewer criterion: `state.json` is written atomically after every page; identical query parameters are sent on every page; no game files are written in `--dry-run`.
+
+- [ ] **T3. Event parsing: teams, kickoff, moneyline mapping**
+  - Commit: `pending`
+  - Human verifiable state: the dry-run log for one event shows parsed `home`/`away`, the kickoff timestamp with its source (`gameStartTime` → `startTime` → `eventDate`), and the mapped home/away/draw token ids.
+  - Reviewer criterion: `"A vs. B"` title suffixes are stripped; a missing draw market is flagged with a note rather than guessed; a date-only kickoff adds a warning note.
+
+- [ ] **T4. Data API `as_of` price fetch (new integration)**
+  - Commit: `pending`
+  - Human verifiable state: `uv run python src/fetch_matchlines.py --max-events 1` writes `data/cache/polymarket/games/<event_id>.json` with `start_price` populated for each mapped line (resolution may still be `pending`).
+  - Reviewer criterion: only `token_id` and `as_of` are sent (no `bucket_seconds`, `start`, `end`, `interval`, `cursor`); `resolution_seconds` is recorded per point; empty `data` is stored as `start_price: null` plus a note.
+
+- [ ] **T5. Resolution derivation and game status**
+  - Commit: `pending`
+  - Human verifiable state: a finished past game file shows `won`/`lost` per line, and `status: "complete"` appears only when all three lines have ids, a resolution, and a start price.
+  - Reviewer criterion: the Yes token is used consistently; `outcomePrices` are aligned with `outcomes`; `umaResolutionStatus` and `closed` are checked; every anomaly is explained in `notes`.
+
+- [ ] **T6. Retry, backoff, and per-line errors**
+  - Commit: `pending`
+  - Human verifiable state: a run that hits throttling logs retries and still completes; a failed line carries a machine-readable `error` while other games continue.
+  - Reviewer criterion: `Retry-After` is honored; at most five attempts; `400`/`404` are recorded per line and do not abort; all logging goes through loguru.
+
+- [ ] **T7. Refresh flags and concurrency**
+  - Commit: `pending`
+  - Human verifiable state: a default run skips an already complete game; `--refresh-fails` re-fetches event metadata by id for an incomplete game; `--refresh` reprocesses everything; `--concurrency` changes the number of in-flight requests.
+  - Reviewer criterion: `--refresh-fails` re-fetches metadata instead of reusing cached token ids; flag precedence is documented and deterministic.
+
+- [ ] **T8. Full backfill and verification**
+  - Commit: `pending`
+  - Human verifiable state: a full run populates `data/cache/polymarket/games/`, logs complete/incomplete counts, and three spot-checked files cover a complete game, a missing-draw game, and a pending future game.
+  - Reviewer criterion: `uv run ruff format .`, `uv run ruff check . --fix`, `uv run ruff check .`, and `uv run ty check` all pass.
+
+## 4. Zero code
+
+This spec contains no implementation code. Endpoint listings and JSON payloads
+are data contracts, not code; behaviour is described in prose or pseudocode
+only.
+
+## 5. Key constants and config
+
+| Constant | Value |
 | --- | --- |
-| Markets | Moneyline only: one Yes token each for home win, away win, draw. No spreads, totals, props, exact score, corners, or halves. |
-| Games | All events with tag `soccer` (tag id `100350`), open and closed. |
-| Price at start | `GET /v2/prices-history?token_id=…&as_of=<kickoff_epoch>`. No `bucket_seconds`, no pagination. |
-| Window | Not applicable. One point per token at kickoff. |
-| Output | One JSON per game in `data/cache/polymarket/games/<event_id>.json`. |
-| Missing data | Represented as `null` ids, `resolution: "pending"`, `start_price: null`, plus a note. No games are skipped silently. |
-| Scheduling | None. Manual `--refresh-fails` reruns fill in games that were pending. |
+| Soccer tag | slug `soccer`, tag id `100350` |
+| Gamma events endpoint | `https://gamma-api.polymarket.com/events/keyset` |
+| Gamma page size | `limit=50` (`limit=100` returns HTTP 406) |
+| Gamma ordering | `order=startDate`, `ascending=false` |
+| Data API prices endpoint | `https://data-api.polymarket.com/v2/prices-history` |
+| Price query | `token_id=<Yes token>`, `as_of=<kickoff epoch seconds>` |
+| Cache directory | `data/cache/polymarket` |
+| State file | `data/cache/polymarket/state.json`, `version: 1` |
+| Game files | `data/cache/polymarket/games/<event_id>.json` |
+| Default concurrency | `4` |
+| Retry attempts | `5` (429/503 only, honoring `Retry-After`) |
+| Rate limits | Gamma `/events` 500 req/10 s; Data API `/v2/prices-history` 200 req/10 s |
+| HTTP client | stdlib `urllib.request`, descriptive `User-Agent` on every request |
+| CLI entry point | `uv run python src/fetch_matchlines.py` |
 
-## 3. Data sources
+## 6. Data sources
 
-### 3.1 Event enumeration (Gamma API)
+### 6.1 Event enumeration (Gamma API)
 
 ```
 GET https://gamma-api.polymarket.com/events/keyset
@@ -47,7 +116,7 @@ GET https://gamma-api.polymarket.com/events/keyset
   `gameStartTime`, `clobTokenIds`, `outcomes`, `outcomePrices`,
   `umaResolutionStatus`, `closedTime`, `resolutionSource`.
 
-### 3.2 Price at kickoff (Data API v2)
+### 6.2 Price at kickoff (Data API v2)
 
 ```
 GET https://data-api.polymarket.com/v2/prices-history
@@ -66,7 +135,7 @@ GET https://data-api.polymarket.com/v2/prices-history
 - Empty `data` is valid: store `start_price: null` with a note.
 - Requires a `User-Agent` header.
 
-### 3.3 Kickoff timestamp
+### 6.3 Kickoff timestamp
 
 Event `startDate` is the **creation** timestamp, not kickoff. Derive kickoff in
 this order:
@@ -77,7 +146,7 @@ this order:
 
 Convert to UTC; `as_of` uses epoch seconds.
 
-### 3.4 Resolution
+### 6.4 Resolution
 
 From Gamma, not from price history:
 
@@ -89,9 +158,9 @@ From Gamma, not from price history:
 - `umaResolutionStatus == "resolved"` and `closed == true` confirm resolution.
 - `resolution` per line: `"won"`, `"lost"`, or `"pending"`.
 
-## 4. Output
+## 7. Output contract
 
-### 4.1 Layout
+### 7.1 Layout
 
 ```
 data/cache/polymarket/
@@ -104,7 +173,7 @@ data/cache/polymarket/
 The script creates these directories. Existing unrelated files under `data/`
 are left untouched.
 
-### 4.2 `state.json`
+### 7.2 `state.json`
 
 ```json
 {
@@ -121,7 +190,7 @@ are left untouched.
   `enumeration_complete` is true, skip enumeration entirely and iterate the
   stored `event_ids`.
 
-### 4.3 Game file
+### 7.3 Game file
 
 ```json
 {
@@ -174,7 +243,7 @@ Field rules:
   date-only kickoff, empty `as_of` data, unresolved game, etc.).
 - `fetched_at`: UTC timestamp of the write.
 
-## 5. Algorithm
+## 8. Algorithm
 
 1. Load `state.json` (create defaults if absent).
 2. While enumeration not complete:
@@ -193,7 +262,7 @@ Field rules:
       then `eventDate`.
    5. Determine resolution from `outcomePrices`, `umaResolutionStatus`,
       `closed`.
-   6. Request `as_of` price for each token at kickoff (retry policy below).
+   6. Request `as_of` price for each token at kickoff (retry policy in §10).
    7. Build the game object, set `status`, write atomically via
       `tmp → os.replace`.
 4. On `--refresh-fails`, repeat step 3 for games whose file has
@@ -201,7 +270,7 @@ Field rules:
    added after the first pass), not just the cached token ids.
 5. On `--refresh`, repeat step 3 for all games regardless of status.
 
-## 6. Resumability
+## 9. Resumability
 
 - Enumeration resumes from the persisted keyset cursor; discovered ids are
   persisted before processing.
@@ -212,7 +281,7 @@ Field rules:
 - No `.partial` files are needed: at most three `as_of` requests per game.
 - Repeated runs are idempotent unless `--refresh` is given.
 
-## 7. HTTP, rate limits, and errors
+## 10. HTTP, rate limits, and errors
 
 - Use stdlib `urllib.request`; no new dependencies.
 - Set a descriptive `User-Agent` on every request.
@@ -226,7 +295,7 @@ Field rules:
   unwritable cache directory).
 - All logging through `loguru`; no `print`.
 
-## 8. CLI
+## 11. CLI
 
 ```
 uv run python src/fetch_matchlines.py \
@@ -241,7 +310,7 @@ uv run python src/fetch_matchlines.py \
 - `--refresh`: reprocess all games, including completed ones.
 - `--refresh-fails`: reprocess only `incomplete` games.
 
-## 9. Code organization
+## 12. Code organization
 
 - `src/schema.py`: `msgspec.Struct` types for `State`, `Game`, `Line`,
   `StartPrice`, and API response payloads. All schemas live here.
@@ -250,7 +319,7 @@ uv run python src/fetch_matchlines.py \
 - Fully annotated functions/methods; Google-style docstrings on every public
   module, class, and function. No `Any` unless unavoidable, no `type: ignore`.
 
-## 10. Caveats
+## 13. Caveats
 
 - Future games have no resolution and no start price yet; they are written as
   `incomplete` and filled by a later `--refresh-fails`.
@@ -264,7 +333,7 @@ uv run python src/fetch_matchlines.py \
 - Resolution from `outcomePrices` reflects the market's payout, which is the
   source of truth for this dataset, not an independent score feed.
 
-## 11. Verification checklist
+## 14. Verification checklist
 
 After implementation:
 
