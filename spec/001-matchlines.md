@@ -45,8 +45,8 @@ each task the human reviews and commits, and the commit hash replaces
   - Human verifiable state: the dry-run log for one event shows parsed `home`/`away`, the kickoff timestamp with its source (`gameStartTime` → `startTime` → `eventDate`), and the mapped home/away/draw token ids.
   - Reviewer criterion: `"A vs. B"` title suffixes are stripped; a missing draw market is flagged with a note rather than guessed; a date-only kickoff adds a warning note.
 
-- [ ] **T4. Data API `as_of` price fetch (new integration)**
-  - Commit: `pending`
+- [x] **T4. Data API `as_of` price fetch (new integration)**
+  - Commit: `3940e30`
   - Human verifiable state: `uv run python src/fetch_matchlines.py --max-events 1` writes `data/cache/polymarket/games/<event_id>.json` with `start_price` populated for each mapped line (resolution may still be `pending`).
   - Reviewer criterion: only `token_id` and `as_of` are sent (no `bucket_seconds`, `start`, `end`, `interval`, `cursor`); `resolution_seconds` is recorded per point; empty `data` is stored as `start_price: null` plus a note.
 
