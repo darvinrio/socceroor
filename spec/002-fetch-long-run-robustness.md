@@ -62,8 +62,8 @@ each task the human reviews and commits, and the commit hash replaces
     worker; every attempt, including retries and refresh by-id requests, passes
     through it; the limits come from `docs/polymarket/rate_limits.md`.
 
-- [ ] **T3. Keep-alive connection pool**
-  - Commit: `pending`
+- [x] **T3. Keep-alive connection pool**
+  - Commit: `fcc1264`
   - Human verifiable state: debug logs show connections being reused for
     consecutive requests to the same host, and processing a page is
     measurably faster than before. Forcing a failure (network toggle) discards
