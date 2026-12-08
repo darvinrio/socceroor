@@ -35,8 +35,8 @@ each task the human reviews and commits, and the commit hash replaces
   - Human verifiable state: `uv run python -c "from src.schema import State, Game, Line, StartPrice"` exits 0, and `uv run ty check` reports zero errors.
   - Reviewer criterion: structs cover every field of the output contract in §7; all fields fully annotated; no `Any`, no `type: ignore`.
 
-- [ ] **T2. Gamma enumeration with resumable state**
-  - Commit: `pending`
+- [x] **T2. Gamma enumeration with resumable state**
+  - Commit: `1fb3552`
   - Human verifiable state: `uv run python src/fetch_matchlines.py --max-events 5 --dry-run` logs five events and writes `data/cache/polymarket/state.json` containing `event_ids` and a cursor; a second run resumes from that cursor instead of page one.
   - Reviewer criterion: `state.json` is written atomically after every page; identical query parameters are sent on every page; no game files are written in `--dry-run`.
 
