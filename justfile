@@ -1,6 +1,6 @@
 # Run the Polymarket soccer matchline fetcher (extra flags pass through).
 # --refresh-fails
-#  --max-events 5 --dry-run
+# --max-events 5 --dry-run
 matchlines *args:
     uv run python src/fetch_matchlines.py {{args}}
 

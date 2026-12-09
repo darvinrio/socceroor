@@ -1,5 +1,9 @@
 # AGENTS.md
 
+## Replying to Human
+
+I am lose my concentration quickly. So instead of paragraphs, give me bullet points and make them very concise. Avoid Verbosity.
+
 ## Tooling
 
 - **uv** — project and environment management. Run all code and tools via `uv run`.

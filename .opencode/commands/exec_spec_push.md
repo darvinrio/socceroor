@@ -14,7 +14,7 @@ Execute the spec file at `$1`.
 
 **Per-task execution:**
 
-- For each task in the spec, spawn a sub-agent with a **fresh context** using model `unsloth/Qwen4-35B-A3B-GGUF:UD-IQ1_S`.
+- For each task in the spec, spawn a sub-agent with a **fresh context** using model `meta/muse-ember-1.1:free`.
   The only instruction to the sub-agent should be: `perform task <task_number> in $1`.
 - After reviewing the sub-agent's work, commit the changes.
 - Save the commit hash back into the spec file next to the task.
